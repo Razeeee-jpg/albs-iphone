@@ -1,0 +1,1990 @@
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 7420e48..b36ac8e 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -4,6 +4,9 @@
+ # Compilers: GCC or Clang (MinGW-w64 on Windows). Needs SDL2, Vulkan headers and loader, glslc.
+ cmake_minimum_required(VERSION 3.16)
+ project(albw_native C CXX)
++if (IOS)   # the iPhone and iPad app (tools/package/ios.sh): runtime/ios.m
++  enable_language(OBJC)
++endif()
+ set(ALBW_NATIVE_VERSION "0.1.3")   # the launcher shows it; the native code's module.json records it
+ # Where the launcher looks for newer releases (GitHub owner/repository; its releases must be public): their packages,
+ # as tools/package names them, update the installation in place (launcher.cpp). A plain variable, not a cache entry: a build
+@@ -38,7 +41,7 @@ string(REPLACE "\r" "" ALBW_AOT_RUNTIME_TEXT "${ALBW_AOT_RUNTIME_TEXT}")
+ # On AArch64 (the Android app) aot_runtime.h's SSE intrinsics are a64/albw_sse_a64.h's: that header is part of the
+ # runtime the native code must match, as build_module.py --target android-arm64 hashes it.
+ set(ALBW_A64 OFF)
+-if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
++if (IOS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+     set(ALBW_A64 ON)
+     file(READ ${ALBW_AOT_DIR}/a64/albw_sse_a64.h ALBW_A64_TEXT)
+     string(REPLACE "\r" "" ALBW_A64_TEXT "${ALBW_A64_TEXT}")
+@@ -263,6 +266,32 @@ else()
+     foreach(f mii.app.romfs bad_word_list.app.romfs shared_font.app.romfs)
+         configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../externals/open_source_archives/${f} ${CMAKE_BINARY_DIR}/sysdata/${f} COPYONLY)
+     endforeach()
++    if (IOS)
++        # SDL's own main starts UIKit, then runs this program's (SDL_main); MoltenVK is linked in statically, and SDL finds
++        # its vkGetInstanceProcAddr among the program's exported functions
++        if (NOT ALBW_SDL2_SOURCE)
++            message(FATAL_ERROR "alinkbetweenscreens: the iOS app needs ALBW_SDL2_SOURCE (SDL 2's source)")
++        endif()
++        target_sources(alinkbetweenscreens PRIVATE runtime/ios.m ${ALBW_SDL2_SOURCE}/src/main/uikit/SDL_uikit_main.c)
++        set_source_files_properties(runtime/ios.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++        target_compile_definitions(alinkbetweenscreens PRIVATE ALBW_IOS)
++        # The app's first screen, in SwiftUI. Its own command, so that the C and C++ options do not reach the Swift compiler.
++        set(ALBW_HOME_OBJ ${CMAKE_CURRENT_BINARY_DIR}/ios_home.o)
++        execute_process(COMMAND xcrun -f swiftc OUTPUT_VARIABLE ALBW_SWIFTC OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
++        get_filename_component(ALBW_SWIFT_LIB ${ALBW_SWIFTC}/../../lib/swift/iphoneos ABSOLUTE)
++        add_custom_command(OUTPUT ${ALBW_HOME_OBJ}
++            COMMAND xcrun -sdk iphoneos swiftc -c -O -wmo -parse-as-library -swift-version 5 -module-name AlbwHome
++                    -target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/runtime/ios.h
++                    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/ios_home.swift -o ${ALBW_HOME_OBJ}
++            DEPENDS runtime/ios_home.swift runtime/ios.h VERBATIM)
++        target_sources(alinkbetweenscreens PRIVATE ${ALBW_HOME_OBJ})
++        set_source_files_properties(${ALBW_HOME_OBJ} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
++        target_link_options(alinkbetweenscreens PRIVATE -L${ALBW_SWIFT_LIB} -L${CMAKE_OSX_SYSROOT}/usr/lib/swift -Wl,-rpath,/usr/lib/swift)
++        target_compile_options(alinkbetweenscreens PRIVATE -ffp-contract=off)   # as on Android
++        target_link_options(alinkbetweenscreens PRIVATE -Wl,-u,_vkGetInstanceProcAddr)
++        target_link_libraries(alinkbetweenscreens PRIVATE "-framework UIKit" "-framework UniformTypeIdentifiers" "-framework Foundation"
++                              "-framework Metal" "-framework QuartzCore" "-framework IOSurface" "-framework CoreGraphics")
++    endif()
+     if (ALBW_A64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+         # AArch64 Linux: the guest's floating point without fused multiply-adds, as on Android
+         target_compile_options(alinkbetweenscreens PRIVATE -ffp-contract=off)
+diff --git a/native/runtime/albw/discord.cpp b/native/runtime/albw/discord.cpp
+index 8aea984..52cdca0 100644
+--- a/native/runtime/albw/discord.cpp
++++ b/native/runtime/albw/discord.cpp
+@@ -27,7 +27,7 @@
+ #include <vector>
+ #ifdef _WIN32
+ #include <windows.h>
+-#elif !defined(__ANDROID__) && !defined(__SWITCH__)
++#elif !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <sys/socket.h>
+@@ -49,7 +49,7 @@
+ 
+ namespace {
+ 
+-#if !defined(__ANDROID__) && !defined(__SWITCH__)
++#if !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)
+ 
+ std::string Json(const std::string& s) {
+     std::string out = "\"";
+@@ -384,7 +384,7 @@ void Change(const std::function<void(Wanted&)>& edit) {
+ 
+ } // namespace
+ 
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+ extern "C" void albw_discord_start(int) {}
+ extern "C" void albw_discord_hold(int) {}
+ extern "C" void albw_discord_tick(void) {}
+diff --git a/native/runtime/albw/launcher.cpp b/native/runtime/albw/launcher.cpp
+index 8a56ebd..ee785c8 100644
+--- a/native/runtime/albw/launcher.cpp
++++ b/native/runtime/albw/launcher.cpp
+@@ -70,6 +70,9 @@
+ #ifdef __APPLE__
+ #include <mach-o/dyld.h>
+ #endif
++#ifdef ALBW_IOS
++#include "ios.h"
++#endif
+ #ifdef __ANDROID__
+ #include <jni.h>
+ #include "android.h"
+@@ -113,7 +116,7 @@ SDL_Window* video_window(void);
+ int video_option(const char* name, const char* value);
+ void albw_overlay_start(int fullscreen, int resolution, int vsync, int volume, int aniso, int fsr, int power_saving);
+ void albw_overlay_launcher(int on);
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+ void albw_overlay_launcher_done(void);
+ void video_keep_open(void);
+ #endif
+@@ -482,9 +485,9 @@ bool Spawn(const std::vector<std::string>& argv, const fs::path& cwd, bool captu
+     child.process = pi.hProcess;
+     child.out = read;
+     return true;
+-#elif defined(__SWITCH__)
++#elif defined(__SWITCH__) || defined(ALBW_IOS)
+     (void)argv; (void)cwd; (void)capture; (void)log; (void)tool; (void)child;
+-    return false;   // no other programs on the Switch (Play starts the .nro again: albw_android_relaunch)
++    return false;   // no other programs on iOS or the Switch (Play starts the .nro again: albw_android_relaunch)
+ #else
+     int fds[2] = {-1, -1};
+     if (capture && pipe(fds)) return false;
+@@ -735,7 +738,13 @@ constexpr const char* CodeFolder = "recomp-android";
+ constexpr const char* CodeFolder = "recomp";
+ #endif
+ fs::path KitFolder() { return S.user / "albw" / "recomp-kit"; }
++#ifdef ALBW_IOS   // inside the app, signed with it (tools/package/iphone.py put it there)
++fs::path LibraryPath() { return ExePath().parent_path() / "Frameworks" / "AlbwAot.framework" / "AlbwAot"; }
++fs::path ModuleInfoPath() { return ExePath().parent_path() / "albw-module.json"; }
++#else
+ fs::path LibraryPath() { return S.user / "albw" / CodeFolder / Library; }
++fs::path ModuleInfoPath() { return S.user / "albw" / CodeFolder / "module.json"; }
++#endif
+ 
+ void Log(const std::string& text) {
+     std::ofstream f(S.user / "albw" / "recomp-build.log", std::ios::binary | std::ios::app);
+@@ -888,7 +897,7 @@ void CheckCode() {
+     const bool readable = true;
+ #endif
+     if (readable && fs::is_regular_file(LibraryPath(), e)) {
+-        const std::string json = ReadText(S.user / "albw" / CodeFolder / "module.json");
++        const std::string json = ReadText(ModuleInfoPath());
+         const std::string runtime = JsonValue(json, "runtime_sha256"), built = JsonValue(json, "built");
+         code = runtime == ALBW_AOT_RUNTIME_SHA256 ? Code::Ready : Code::Outdated;
+         if (!built.empty()) note = "Built " + built + (code == Code::Ready ? "." : " for another version of alinkbetweenscreens.");
+@@ -902,7 +911,7 @@ void CheckCode() {
+                    dump_release_name(g_release) + " one.";
+         }
+     }
+-#if !defined(__ANDROID__) && !defined(__SWITCH__)
++#if !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)
+     // the game can start: the program that starts it without the launcher (RecompLauncher starts it its own way, and
+     // its updates own the program's folder)
+     if (code == Code::Ready && !UnderRecompLauncher()) WriteDirect();
+@@ -1459,7 +1468,7 @@ std::string Build(const std::string& game, bool android) {
+ }
+ 
+ void StartBuild(bool android) {
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+     return;   // built on a PC (Build for Android there)
+ #endif
+     std::string game;
+@@ -1667,6 +1676,8 @@ void OpenFolder(const fs::path& dir) {
+     ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+ #elif defined(__ANDROID__)
+     (void)dir;   // the overlay shows the folder instead
++#elif defined(ALBW_IOS)
++    albw_ios_open_folder(Utf8(fs::absolute(dir, e)).c_str());
+ #else
+     Child c;
+ #ifdef __APPLE__
+@@ -1937,7 +1948,7 @@ std::string ImportSaves(const fs::path& from, fs::path& backup) {
+ 
+ // The Android app has no folder dialog: its Find saves looks through the whole user folder, where a PC copies them
+ // over USB (#76), leaving out the saves an import replaced (albw/save-backups).
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+ constexpr bool SavesFromUserFolder = true;
+ #else
+ constexpr bool SavesFromUserFolder = false;
+@@ -2599,6 +2610,8 @@ void OpenPage(const std::string& url) {
+     ShellExecuteW(nullptr, L"open", Wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+ #elif defined(__ANDROID__)
+     albw_android_open_url(url.c_str());   // the system's browser (AlbwActivity)
++#elif defined(ALBW_IOS)
++    SDL_OpenURL(url.c_str());
+ #else
+     Child c;
+ #ifdef __APPLE__
+@@ -2749,7 +2762,7 @@ constexpr const char* RandomizerPageUrl = "https://github.com/rickfay/z17-random
+ #if defined(_WIN32) && defined(_M_X64) || defined(_WIN32) && defined(__x86_64__)
+ constexpr const char* RandomizerZip = "albwr-x86_64-pc-windows-gnu.zip";
+ constexpr const char* RandomizerSha = "3542a65e145cdaddf863b4a18799e9181691c320aaf4cf0c4bf2cedfdc1c3b6b";
+-#elif defined(__APPLE__) && defined(__aarch64__)
++#elif defined(__APPLE__) && defined(__aarch64__) && !defined(ALBW_IOS)
+ constexpr const char* RandomizerZip = "albwr-aarch64-apple-darwin.zip";
+ constexpr const char* RandomizerSha = "2f2b6514994e052f2ae2396c69ae0ff4cc32234415b81db75e11be590697a462";
+ #elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+@@ -2759,7 +2772,7 @@ constexpr const char* RandomizerSha = "30b38d5ebedfde5f808933df3c6e4d270a9adb2df
+ constexpr const char* RandomizerZip = "albwr-aarch64-unknown-linux-musl.zip";
+ constexpr const char* RandomizerSha = "8f63821d9ae72d684f2bf218f7e89e5f1d8e0fdc439ec9dec4ca58a863e50356";
+ #else
+-constexpr const char* RandomizerZip = "";   // (Android: no program can be run from a download there)
++constexpr const char* RandomizerZip = "";   // (Android, iOS: no program can be run from a download there)
+ constexpr const char* RandomizerSha = "";
+ #endif
+ #ifdef _WIN32
+@@ -3810,13 +3823,17 @@ bool StartGame() {
+         albw_android_relaunch(static_cast<int>(argv.size()), argv.data());
+     }
+ #endif
+-#ifdef __SWITCH__
+-    {   // the game in this same program once the launcher has closed (main.c): the Switch starts no second one
++#if defined(__SWITCH__) || defined(ALBW_IOS)
++    {   // the game in this same program once the launcher has closed (main.c): iOS and the Switch start no second one
+         std::fprintf(stderr, "launcher: starting the game\n");
+         setenv("ALBW_STARTED_BY", started_by, 1);
+         std::vector<const char*> argv;
+         for (const std::string& a : args) argv.push_back(a.c_str());
++#ifdef ALBW_IOS
++        albw_ios_play(static_cast<int>(argv.size()), argv.data());
++#else
+         albw_nx_play(static_cast<int>(argv.size()), argv.data());
++#endif
+         video_keep_open();   // its window is the game's next
+         std::scoped_lock lock{S.lock};
+         S.quit = true;
+@@ -3917,8 +3934,8 @@ void Publish() {
+         s.import_note = S.import_note;
+         s.import_bad = S.import_bad;
+         if (S.import_progress >= 0.f) s.can_play = false;
+-#elif defined(__SWITCH__)
+-        s.can_build = false;   // built on a PC (its Build for Android: the same code runs on the Switch)
++#elif defined(__SWITCH__) || defined(ALBW_IOS)
++        s.can_build = false;   // built on a PC (its Build for Android: the same code runs on the Switch; iOS: iphone.py)
+ #else
+         s.android_build = true;
+         s.android_note = S.android_note;
+@@ -3987,7 +4004,7 @@ std::string AlbwHideHome(const std::string& s) { return HideHome(s); }
+ extern "C" void albw_report_game_start(const char* user_dir) {
+     S.user = FromUtf8(user_dir && *user_dir ? user_dir : "user");
+     game_reports = ReportOption();
+-#if !defined(__ANDROID__) && !defined(__SWITCH__)
++#if !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)
+     // Quit to the launcher wherever a launcher's process waits for the game (its window or not): since closing the game
+     // ends the program (Launcher), it is the way back to the launcher's window
+     if (std::getenv("ALBW_STARTED_BY")) game_has_launcher = true;
+@@ -4091,7 +4108,7 @@ extern "C" void albw_launcher_action(int kind, const char* text) {
+         if (ready) {
+             albw_settings_save();
+             recomp_saves_pause();   // save sync: the game's process takes over (a transfer under way finishes first)
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+             StartGame();
+ #else
+             if (StartGame()) video_show(0);
+@@ -4110,6 +4127,13 @@ extern "C" void albw_launcher_action(int kind, const char* text) {
+ #ifdef __ANDROID__
+         StartImport(0);
+         break;
++#elif defined(ALBW_IOS)
++        {   // moved into user/game/ once chosen (Launcher's loop takes it)
++            std::error_code e;
++            fs::create_directories(S.user / "game", e);
++            albw_ios_pick_game(Utf8(S.user / "game").c_str());
++        }
++        break;
+ #endif
+         std::string current;
+         {
+@@ -4292,6 +4316,8 @@ void Setup(bool own_log = true) {
+         }
+     }
+     own_log = false;   // the session's log has the launcher's lines too: the game runs in this same program (main.c)
++#elif defined(ALBW_IOS)
++    own_log = false;   // (as on the Switch)
+ #endif
+     if (!own_log) setvbuf(stderr, nullptr, _IONBF, 0);
+     else {   // the launcher's own log (a program without a console has no stderr)
+@@ -4317,11 +4343,15 @@ void Setup(bool own_log = true) {
+ #endif
+ }
+ 
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+ // A game file copied into the user folder (or its game/ folder): the first that can be the game, else the first found
+ std::string FindGame() {
+     std::string first;
+-    for (const fs::path& dir : {S.user, S.user / "game", S.root}) {
++    for (const fs::path& dir : {S.user, S.user / "game",
++#ifdef ALBW_IOS
++                                ExePath().parent_path() / "game",   // inside the app: iphone.py put it there
++#endif
++                                S.root}) {
+         std::error_code e;
+         for (const auto& entry : fs::directory_iterator(dir, e)) {
+             std::string ext = Utf8(entry.path().extension());
+@@ -4338,7 +4368,7 @@ std::string FindGame() {
+ 
+ void ReadGame() {
+     std::string game = Trim(ReadText(S.user / "albw" / "game-path.txt"));
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+     std::error_code e;
+     if (game.empty() || !fs::is_regular_file(FromUtf8(game), e)) {   // copied in over USB: found there
+         game = FindGame();
+@@ -4456,6 +4486,17 @@ int Launcher() {
+         }
+         ApplyInstalled();   // a GPU driver AlbwActivity unpacked
+         ApplyImported();    // a game file or native code AlbwActivity copied in
++#endif
++#ifdef ALBW_IOS
++        if (char path[4096], note[512]; albw_ios_picked(path, sizeof path, note, sizeof note)) {
++            if (*path) SetGame(path);
++            else {
++                Say("launcher: the game file was not copied in: %s\n", note);
++                std::scoped_lock lock{S.lock};
++                S.game_note = note;
++                S.dirty = true;
++            }
++        }
+ #endif
+         static auto looked = std::chrono::steady_clock::now();
+         if (const auto now = std::chrono::steady_clock::now(); *RandomizerZip && now - looked >= std::chrono::seconds(1)) {
+@@ -4543,7 +4584,7 @@ int PlayWithoutLauncher(const char* how) {
+         return Launcher();
+     }
+     started_by = how;
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+     (void)own_updates;
+     StartGame();   // the game follows in this same program (main.c)
+     return 0;
+@@ -4695,3 +4736,45 @@ extern "C" int albw_launcher_prepare(const char* game, const char* done) {
+     Say("launcher: built in %lld s\n", static_cast<long long>(seconds));
+     return finished("Built in " + std::to_string(seconds / 60) + " min " + std::to_string(seconds % 60) + " s");
+ }
++
++#ifdef ALBW_IOS
++// The app's first screen (ios_home.swift): whether the game can start, and settings.ini, which Play then reads
++extern "C" int albw_ios_ready(char* note, size_t n) {
++    static bool set_up = false;
++    if (!std::exchange(set_up, true)) Setup();
++    ReadGame();
++    CheckCode();
++    std::scoped_lock lock{S.lock};
++    const bool game = !S.game.empty() && S.game_note.empty();
++    std::snprintf(note, n, "%s", S.game.empty()                ? "Aucun jeu dans l'app. Refais l'app avec INSTALLER.bat."
++                                 : !game                       ? S.game_note.c_str()
++                                 : S.code == Code::Missing     ? "Cette app ne contient pas le code du jeu. Refais l'app avec INSTALLER.bat."
++                                 : S.code != Code::Ready       ? "Le code du jeu vient d'une autre version. Refais l'app avec INSTALLER.bat."
++                                                               : "");
++    return game && S.code == Code::Ready;
++}
++extern "C" double albw_ios_number(const char* section, const char* key, double fallback) {
++    return AlbwIni::File(Utf8(S.settings)).Number(section, key, fallback);
++}
++extern "C" int albw_ios_flag(const char* section, const char* key, int fallback) {
++    return AlbwIni::File(Utf8(S.settings)).Bool(section, key, fallback != 0);
++}
++extern "C" int albw_ios_text_is(const char* section, const char* key, const char* value, const char* fallback) {
++    return AlbwIni::File(Utf8(S.settings)).String(section, key, fallback) == value;
++}
++template <class Set>
++static void IosSet(const Set& set) {
++    AlbwIni::File file(Utf8(S.settings));
++    set(file);
++    if (!file.Save()) Say("launcher: could not save the settings\n");
++}
++extern "C" void albw_ios_set_number(const char* section, const char* key, double value) {
++    IosSet([&](AlbwIni::File& f) { f.SetNumber(section, key, value); });
++}
++extern "C" void albw_ios_set_flag(const char* section, const char* key, int value) {
++    IosSet([&](AlbwIni::File& f) { f.SetBool(section, key, value != 0); });
++}
++extern "C" void albw_ios_set_text(const char* section, const char* key, const char* value) {
++    IosSet([&](AlbwIni::File& f) { f.SetString(section, key, value); });
++}
++#endif
+diff --git a/native/runtime/albw/mods.cpp b/native/runtime/albw/mods.cpp
+index 18292d7..3baa545 100644
+--- a/native/runtime/albw/mods.cpp
++++ b/native/runtime/albw/mods.cpp
+@@ -21,6 +21,9 @@
+ #include <shellapi.h>
+ #else
+ #include <spawn.h>
++#ifdef ALBW_IOS
++#include "ios.h"
++#endif
+ #include <sys/wait.h>
+ extern char** environ;
+ #endif
+@@ -524,6 +527,8 @@ void OpenFolder(const std::string& path) {
+     ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+ #elif defined(__SWITCH__)
+     (void)path;   // no file manager to open on the Switch
++#elif defined(ALBW_IOS)
++    albw_ios_open_folder(path.c_str());
+ #else
+     pid_t pid;
+ #ifdef __APPLE__
+diff --git a/native/runtime/albw/overlay_host.cpp b/native/runtime/albw/overlay_host.cpp
+index a1e3271..046233a 100644
+--- a/native/runtime/albw/overlay_host.cpp
++++ b/native/runtime/albw/overlay_host.cpp
+@@ -506,7 +506,7 @@ extern "C" void albw_controls_changed(void) { albw_input_bindings_changed(); Ref
+ extern "C" void albw_overlay_launcher(int on) {
+     launcher_mode = on != 0;
+ }
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+ /// The launcher done, the game next in the same program (main.c): the menu is the game's, and closed.
+ extern "C" void albw_overlay_launcher_done(void) {
+     launcher_mode = false;
+@@ -845,7 +845,7 @@ extern "C" void albw_overlay_frame(void) {
+         O().SetEmulatorSettings(emulator);
+     }
+ #endif
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ALBW_IOS)
+     constexpr bool ask = true;
+     static int keyboard = 0;
+ #else
+diff --git a/native/runtime/albw/touch_controls.cpp b/native/runtime/albw/touch_controls.cpp
+index 8509823..f211453 100644
+--- a/native/runtime/albw/touch_controls.cpp
++++ b/native/runtime/albw/touch_controls.cpp
+@@ -73,7 +73,7 @@ struct State {
+ constexpr unsigned HoldMs = 60;
+ 
+ bool Here() {   // a phone or a tablet
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ALBW_IOS)
+     return true;
+ #else
+     static const bool here = std::getenv("PWR_ALBW_TOUCH_CONTROLS") != nullptr;
+diff --git a/native/runtime/cpu.h b/native/runtime/cpu.h
+index e241c76..0d6011d 100644
+--- a/native/runtime/cpu.h
++++ b/native/runtime/cpu.h
+@@ -54,12 +54,23 @@ enum { EXIT_BRANCH = 0, EXIT_SVC = 1, EXIT_INTERPRET = 2, EXIT_PATCHED = 3 };
+ 
+ extern uint8_t *g_mem;
+ 
+-static inline uint32_t rd8(uint32_t a)  { return g_mem[a]; }
+-static inline uint32_t rd16(uint32_t a) { uint16_t v; memcpy(&v, g_mem + a, 2); return v; }
+-static inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return v; }
+-static inline void wr8(uint32_t a, uint32_t v)  { g_mem[a] = (uint8_t)v; }
+-static inline void wr16(uint32_t a, uint32_t v) { uint16_t x = (uint16_t)v; memcpy(g_mem + a, &x, 2); }
+-static inline void wr32(uint32_t a, uint32_t v) { memcpy(g_mem + a, &v, 4); }
++/* The guest's address space. iOS gives an ordinarily signed app too little room for 4 GiB in one piece, and the game's
++   memory all lies below 0x20000000 (kernel.h): 1 GiB there, where an access past it reads 0 and writes nothing, as the
++   untouched memory it finds elsewhere. */
++#ifdef ALBW_IOS
++#define RT_MEM_SIZE ((uint64_t)1 << 30)
++#define RT_IN_MEM(a, n) ((uint64_t)(a) + (n) <= RT_MEM_SIZE)
++#else
++#define RT_MEM_SIZE ((uint64_t)1 << 32)
++#define RT_IN_MEM(a, n) 1
++#endif
++
++static inline uint32_t rd8(uint32_t a)  { return RT_IN_MEM(a, 1) ? g_mem[a] : 0; }
++static inline uint32_t rd16(uint32_t a) { uint16_t v = 0; if (RT_IN_MEM(a, 2)) memcpy(&v, g_mem + a, 2); return v; }
++static inline uint32_t rd32(uint32_t a) { uint32_t v = 0; if (RT_IN_MEM(a, 4)) memcpy(&v, g_mem + a, 4); return v; }
++static inline void wr8(uint32_t a, uint32_t v)  { if (RT_IN_MEM(a, 1)) g_mem[a] = (uint8_t)v; }
++static inline void wr16(uint32_t a, uint32_t v) { uint16_t x = (uint16_t)v; if (RT_IN_MEM(a, 2)) memcpy(g_mem + a, &x, 2); }
++static inline void wr32(uint32_t a, uint32_t v) { if (RT_IN_MEM(a, 4)) memcpy(g_mem + a, &v, 4); }
+ 
+ /* dispatch.cpp: the recompiled code */
+ void rt_set_entries_file(const char *path);    /* where code the module lacks is listed (build_module.py --extra) */
+diff --git a/native/runtime/dispatch.cpp b/native/runtime/dispatch.cpp
+index 09e3092..6e8156b 100644
+--- a/native/runtime/dispatch.cpp
++++ b/native/runtime/dispatch.cpp
+@@ -303,7 +303,7 @@ extern "C" int rt_module_load(const char* path, const uint8_t text_sha256[32]) {
+     }
+     pages.resize(1u << 20);
+     for (uint32_t i = 0; i < (1u << 20); ++i) {
+-        pages[i] = g_mem + (static_cast<size_t>(i) << 12);
++        pages[i] = RT_IN_MEM(static_cast<uint64_t>(i) << 12, 0x1000) ? g_mem + (static_cast<size_t>(i) << 12) : nullptr;   // (none: rd32 and the like)
+     }
+     std::fprintf(stderr, "native: %zu entry points in %u shards from %s\n", entries,
+                  module->shard_count, path);
+diff --git a/native/runtime/ios.h b/native/runtime/ios.h
+new file mode 100644
+index 0000000..4411925
+--- /dev/null
++++ b/native/runtime/ios.h
+@@ -0,0 +1,39 @@
++/* The iOS app's side of the program (ios.m). iOS starts no second program, so the launcher and the game run one after
++ * the other in this one, as on the Switch (main.c). It runs only code signed with the app: the native code is built on a
++ * computer and put into the app before it is signed (tools/package/iphone.py). */
++#pragma once
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The app's first screen (ios_home.swift): runs until the player chooses */
++enum { ALBW_HOME_PLAY = 1, ALBW_HOME_LAUNCHER = 2 };
++int albw_ios_home(void);
++/* ...and what it asks of launcher.cpp: 1 when the game can start, else 0 and why; settings.ini's values by section and key */
++int albw_ios_ready(char *note, size_t n);
++double albw_ios_number(const char *section, const char *key, double fallback);
++void albw_ios_set_number(const char *section, const char *key, double value);
++int albw_ios_flag(const char *section, const char *key, int fallback);
++void albw_ios_set_flag(const char *section, const char *key, int value);
++void albw_ios_set_text(const char *section, const char *key, const char *value);
++int albw_ios_text_is(const char *section, const char *key, const char *value, const char *fallback);
++
++/* The app's Documents folder, which holds user/: the Files app and a computer show it */
++const char *albw_ios_documents(void);
++/* The system's file picker for the game file, which is then moved into `folder` */
++void albw_ios_pick_game(const char *folder);
++/* 1 once a file was chosen: its path in out, or "" and why it could not be kept in note */
++int albw_ios_picked(char *out, size_t n, char *note, size_t note_n);
++/* The native code would not load: what iOS says of its signature, and whether the app's other library loads (the log) */
++void albw_ios_module_refused(const char *path);
++/* A folder of the app's, in the Files app */
++void albw_ios_open_folder(const char *path);
++/* Play: the game's arguments kept for main.c, which runs the game once the launcher has closed */
++void albw_ios_play(int argc, const char *const *argv);
++int albw_ios_play_args(int *argc, char ***argv);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/native/runtime/ios.m b/native/runtime/ios.m
+new file mode 100644
+index 0000000..0c9da3f
+--- /dev/null
++++ b/native/runtime/ios.m
+@@ -0,0 +1,103 @@
++/* The iOS app's side of the program (ios.h). Everything here runs on the main thread, where SDL runs main. */
++#include "ios.h"
++#import <UIKit/UIKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#include <SDL.h>
++#include <SDL_syswm.h>
++#include <dlfcn.h>
++#include <stdlib.h>
++#include <string.h>
++
++extern SDL_Window *video_window(void);   /* video.c */
++
++const char *albw_ios_documents(void) {
++    static char path[4096];
++    if (!path[0]) {
++        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
++        snprintf(path, sizeof path, "%s", dir.fileSystemRepresentation);
++    }
++    return path;
++}
++
++static NSString *picked_path, *picked_note;   /* the last choice, until albw_ios_picked takes it */
++
++@interface AlbwPicker : NSObject <UIDocumentPickerDelegate>
++@property(nonatomic, copy) NSString *folder;
++@end
++@implementation AlbwPicker
++- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
++    (void)controller;
++    NSURL *from = urls.firstObject;   /* a copy the system made for the app (asCopy) */
++    if (!from) return;
++    NSURL *to = [[NSURL fileURLWithPath:self.folder isDirectory:YES] URLByAppendingPathComponent:from.lastPathComponent];
++    NSFileManager *files = NSFileManager.defaultManager;
++    NSError *error = nil;
++    BOOL ok;
++    if ([files fileExistsAtPath:to.path]) ok = [files replaceItemAtURL:to withItemAtURL:from backupItemName:nil options:0 resultingItemURL:nil error:&error];
++    else ok = [files moveItemAtURL:from toURL:to error:&error];
++    picked_path = ok ? to.path : @"";
++    picked_note = ok ? @"" : (error.localizedDescription ?: @"The file could not be copied.");
++}
++@end
++
++void albw_ios_pick_game(const char *folder) {
++    static AlbwPicker *delegate;   /* (the picker holds it weakly) */
++    SDL_SysWMinfo info;
++    SDL_VERSION(&info.version);
++    if (!SDL_GetWindowWMInfo(video_window(), &info)) return;
++    UIViewController *root = info.info.uikit.window.rootViewController;
++    if (!root || root.presentedViewController) return;
++    if (!delegate) delegate = [AlbwPicker new];
++    delegate.folder = @(folder);
++    /* any file: .3ds, .cci, .cxi and .zcci have no type of their own on iOS; the launcher checks the one chosen */
++    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeItem ] asCopy:YES];
++    picker.delegate = delegate;
++    [root presentViewController:picker animated:YES completion:nil];
++}
++
++int albw_ios_picked(char *out, size_t n, char *note, size_t note_n) {
++    if (!picked_path) return 0;
++    snprintf(out, n, "%s", picked_path.UTF8String);
++    snprintf(note, note_n, "%s", picked_note.UTF8String);
++    picked_path = picked_note = nil;
++    return 1;
++}
++
++void albw_ios_module_refused(const char *path) {
++    /* dyld gives every refusal the same words; the system's own check has a code for each */
++    void *mis = dlopen("/usr/lib/libmis.dylib", RTLD_NOW);
++    int (*check)(CFStringRef, CFDictionaryRef, CFDictionaryRef *) = mis ? dlsym(mis, "MISValidateSignatureAndCopyInfo") : NULL;
++    CFStringRef (*words)(int) = mis ? dlsym(mis, "MISCopyErrorStringForErrorCode") : NULL;
++    NSString *other = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/Shaderc.framework/Shaderc"];
++    for (NSString *file in @[ @(path), other, NSBundle.mainBundle.executablePath ]) {
++        const int code = check ? check((__bridge CFStringRef)file, (__bridge CFDictionaryRef)@{@"ValidateSignatureOnly" : @YES}, NULL) : -1;
++        NSString *said = check && words ? CFBridgingRelease(words(code)) : @"no check here";
++        fprintf(stderr, "ios: signature of %s: 0x%08x (%s)\n", file.lastPathComponent.UTF8String, (unsigned)code, said.UTF8String);
++    }
++    fprintf(stderr, "ios: the app's other library: %s\n", dlopen(other.fileSystemRepresentation, RTLD_NOW) ? "loads" : dlerror());
++}
++
++void albw_ios_open_folder(const char *path) {
++    NSURLComponents *url = [NSURLComponents new];
++    url.scheme = @"shareddocuments";
++    url.host = @"";
++    url.path = @(path);
++    if (url.URL) [UIApplication.sharedApplication openURL:url.URL options:@{} completionHandler:nil];
++}
++
++static char **play_argv;
++static int play_argc;
++void albw_ios_play(int argc, const char *const *argv) {
++    char **a = calloc((size_t)argc + 1, sizeof *a);
++    if (!a) return;
++    for (int i = 0; i < argc; i++) a[i] = strdup(argv[i]);
++    play_argv = a;
++    play_argc = argc;
++}
++int albw_ios_play_args(int *argc, char ***argv) {
++    if (!play_argv) return 0;
++    *argc = play_argc;
++    *argv = play_argv;
++    play_argv = NULL;
++    return 1;
++}
+diff --git a/native/runtime/ios_home.swift b/native/runtime/ios_home.swift
+new file mode 100644
+index 0000000..36811f2
+--- /dev/null
++++ b/native/runtime/ios_home.swift
+@@ -0,0 +1,249 @@
++// The app's first screen: Play, the settings most people change, and why the last start failed. It writes the same
++// settings.ini as the full launcher (launcher.cpp), which stays one button away for the rest: mods, co-op, saves.
++import SwiftUI
++import UIKit
++
++/// settings.ini through launcher.cpp, read again at each redraw
++private final class Settings: ObservableObject {
++    func flag(_ name: String, _ fallback: Bool, _ section: String = "General") -> Binding<Bool> {
++        Binding(get: { albw_ios_flag(section, name, fallback ? 1 : 0) != 0 },
++                set: { self.objectWillChange.send(); albw_ios_set_flag(section, name, $0 ? 1 : 0) })
++    }
++    func number(_ name: String, _ fallback: Double, _ section: String = "General") -> Binding<Double> {
++        Binding(get: { albw_ios_number(section, name, fallback) },
++                set: { self.objectWillChange.send(); albw_ios_set_number(section, name, $0) })
++    }
++    func whole(_ name: String, _ fallback: Int, _ section: String = "General") -> Binding<Int> {
++        let value = number(name, Double(fallback), section)
++        return Binding(get: { Int(value.wrappedValue) }, set: { value.wrappedValue = Double($0) })
++    }
++    /// The full launcher's upscaling choice, "fsr" or "linear"
++    var fsr: Binding<Bool> {
++        Binding(get: { albw_ios_text_is("native", "filter", "fsr", "fsr") != 0 },
++                set: { self.objectWillChange.send(); albw_ios_set_text("native", "filter", $0 ? "fsr" : "linear") })
++    }
++}
++
++/// The last session's log, when that session failed to start or crashed (log.c, main.c)
++private struct Failure {
++    let log: URL
++    let reason: String
++
++    static var logs: URL { URL(fileURLWithPath: String(cString: albw_ios_documents())).appendingPathComponent("user/logs") }
++
++    static func last() -> Failure? {
++        let names = ((try? FileManager.default.contentsOfDirectory(atPath: logs.path)) ?? []).filter { $0.hasSuffix(".log") }.sorted()
++        guard names.count > 1 else { return nil }   // the newest is this session's
++        let log = logs.appendingPathComponent(names[names.count - 2])
++        guard let data = try? Data(contentsOf: log) else { return nil }
++        let lines = String(decoding: data.suffix(20_000), as: UTF8.self).split(separator: "\n").map(String.init)
++        guard lines.contains(where: { $0.contains("(the game could not start)") || $0.contains("native: crashed:") }) else { return nil }
++        let crash = lines.lastIndex { $0.contains("native: crashed:") }
++        let shown = crash.map { lines[$0...].prefix(4) } ?? lines.filter { !$0.contains("exit:") }.suffix(3)
++        return Failure(log: log, reason: shown.joined(separator: "\n"))
++    }
++}
++
++private extension View {
++    @ViewBuilder func mainButton() -> some View {
++        if #available(iOS 26, *) { buttonStyle(.glassProminent) } else { buttonStyle(.borderedProminent) }
++    }
++    @ViewBuilder func sideButton() -> some View {
++        if #available(iOS 26, *) { buttonStyle(.glass) } else { buttonStyle(.bordered) }
++    }
++}
++
++/// Two worlds meeting along a tilted seam: day on one side, dusk on the other
++private struct Backdrop: View {
++    var body: some View {
++        GeometryReader { space in
++            let w = space.size.width, h = space.size.height
++            ZStack {
++                LinearGradient(colors: [Color(red: 0.03, green: 0.20, blue: 0.24), Color(red: 0.09, green: 0.45, blue: 0.40)],
++                               startPoint: .topLeading, endPoint: .bottomTrailing)
++                Path { p in
++                    p.move(to: CGPoint(x: w * 0.66, y: 0))
++                    p.addLine(to: CGPoint(x: w, y: 0))
++                    p.addLine(to: CGPoint(x: w, y: h))
++                    p.addLine(to: CGPoint(x: w * 0.46, y: h))
++                    p.closeSubpath()
++                }
++                .fill(LinearGradient(colors: [Color(red: 0.24, green: 0.13, blue: 0.38), Color(red: 0.80, green: 0.36, blue: 0.33)],
++                                     startPoint: .top, endPoint: .bottomTrailing))
++                Path { p in
++                    p.move(to: CGPoint(x: w * 0.66, y: 0))
++                    p.addLine(to: CGPoint(x: w * 0.46, y: h))
++                }
++                .stroke(Color(red: 1, green: 0.88, blue: 0.62), lineWidth: 2)
++            }
++        }
++        .ignoresSafeArea()
++        .accessibilityHidden(true)
++    }
++}
++
++private struct Home: View {
++    let choose: (Int32) -> Void
++    @State private var ready = false
++    @State private var note = ""
++    @State private var failure: Failure?
++    @State private var settings = UserDefaults.standard.string(forKey: "screen") == "settings"   // (-screen settings: ios_home_preview.sh)
++
++    init(choose: @escaping (Int32) -> Void) { self.choose = choose }
++
++    var body: some View {
++        ZStack(alignment: .leading) {
++            Backdrop()
++            VStack(alignment: .leading, spacing: 18) {
++                Spacer(minLength: 0)
++                Text("Between\nScreens")
++                    .font(.system(size: 54, weight: .heavy, design: .rounded))
++                    .foregroundStyle(.white)
++                    .minimumScaleFactor(0.6)
++                    .accessibilityAddTraits(.isHeader)
++                if !note.isEmpty {
++                    Label(note, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.white).font(.callout)
++                }
++                if let failure { FailureCard(failure: failure) { self.failure = nil } }
++                buttons
++            }
++            .frame(maxWidth: 520, alignment: .leading)
++            .padding(.horizontal, 28)
++            .padding(.vertical, 20)
++        }
++        .sheet(isPresented: $settings) { SettingsSheet { choose(Int32(ALBW_HOME_LAUNCHER)) } }
++        .onAppear {
++            var text = [CChar](repeating: 0, count: 512)
++            ready = albw_ios_ready(&text, text.count) != 0
++            note = String(cString: text)
++            failure = Failure.last()
++        }
++    }
++
++    @ViewBuilder private var buttons: some View {
++        let row = HStack(spacing: 14) {
++            Button { choose(Int32(ALBW_HOME_PLAY)) } label: {
++                Label("Jouer", systemImage: "play.fill").font(.title3.bold()).padding(.horizontal, 22).padding(.vertical, 6)
++            }
++            .mainButton()
++            .disabled(!ready)
++            Button { settings = true } label: {
++                Label("Réglages", systemImage: "slider.horizontal.3").font(.title3).padding(.horizontal, 8).padding(.vertical, 6)
++            }
++            .sideButton()
++            .foregroundStyle(.white)
++        }
++        .tint(.orange)
++        if #available(iOS 26, *) { GlassEffectContainer(spacing: 14) { row } } else { row }
++    }
++}
++
++private struct FailureCard: View {
++    let failure: Failure
++    let close: () -> Void
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 8) {
++            Text("La dernière partie s'est arrêtée").font(.headline)
++            Text(failure.reason).font(.caption.monospaced()).lineLimit(5).textSelection(.enabled)
++            HStack(spacing: 20) {
++                ShareLink("Envoyer le journal", item: failure.log)
++                Button("Masquer", action: close)
++            }
++            .font(.callout.bold())
++        }
++        .padding(14)
++        .foregroundStyle(.white)
++        .tint(Color(red: 1, green: 0.88, blue: 0.62))
++        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
++    }
++}
++
++private struct SettingsSheet: View {
++    let launcher: () -> Void
++    @StateObject private var s = Settings()
++    @Environment(\.dismiss) private var dismiss
++
++    init(launcher: @escaping () -> Void) { self.launcher = launcher }
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("Image") {
++                    Picker("Images par seconde", selection: s.whole("frame_rate", 60)) { ForEach([60, 90, 120], id: \.self) { Text("\($0)") } }
++                    Picker("Résolution", selection: s.whole("resolution", 4, "native")) {
++                        Text("Automatique").tag(0)
++                        ForEach(1..<11) { Text("\($0 * 240) lignes").tag($0) }
++                    }
++                    Toggle("Netteté FSR", isOn: s.fsr)
++                    Toggle("Lissage des contours", isOn: s.flag("fxaa", false))
++                    Toggle("HDR", isOn: s.flag("hdr", false))
++                    Toggle("Remplir tout l'écran", isOn: s.flag("ultrawide", true)).disabled(!s.flag("widescreen", true).wrappedValue)
++                    Toggle("Compteur d'images", isOn: s.flag("show_fps", false))
++                }
++                Section {
++                    Toggle("Boutons à l'écran", isOn: s.flag("touch_controls", true))
++                    SliderRow(name: "Taille", value: s.number("touch_size", 1), range: 0.7...1.3)
++                    SliderRow(name: "Opacité", value: s.number("touch_opacity", 0.75), range: 0.15...1)
++                    Toggle("Marche droite", isOn: s.flag("straight_stick", false))
++                } header: { Text("Commandes") } footer: { Text("Les boutons disparaissent quand une manette est utilisée.") }
++                Section {
++                    SliderRow(name: "Volume", value: s.number("volume", 100, "native"), range: 0...100, percent: 1)
++                    Picker("Langue du jeu", selection: s.whole("language", 1)) {
++                        Text("Français").tag(2); Text("English").tag(1); Text("Español").tag(5); Text("Deutsch").tag(3); Text("Italiano").tag(4)
++                    }
++                } header: { Text("Son et langue") } footer: { Text("Allemand et italien : version européenne du jeu seulement.") }
++                Section("Triche") {
++                    Toggle("Invincible", isOn: s.flag("invincible", false))
++                    Toggle("Énergie infinie", isOn: s.flag("infinite_energy", false))
++                    Toggle("Rubis au maximum", isOn: s.flag("max_rupees", false))
++                }
++                Section {
++                    Button("Ouvrir le dossier de l'app") { albw_ios_open_folder(String(cString: albw_ios_documents()) + "/user") }
++                    Button("Ouvrir le lanceur complet", action: launcher)
++                } footer: { Text("Le dossier contient sauvegardes, journaux et packs de textures. Le lanceur complet a tout le reste : manette, mods, coop, import de sauvegardes.") }
++            }
++            .navigationTitle("Réglages")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { dismiss() } } }
++        }
++        .tint(.orange)
++    }
++}
++
++private struct SliderRow: View {
++    let name: String
++    let value: Binding<Double>
++    let range: ClosedRange<Double>
++    var percent = 100.0   // what one unit is, in %
++
++    var body: some View {
++        LabeledContent(name) {
++            HStack {
++                Slider(value: value, in: range).frame(minWidth: 140, maxWidth: 260).accessibilityLabel(name)
++                Text("\(Int((value.wrappedValue * percent).rounded())) %").monospacedDigit().frame(width: 58, alignment: .trailing)
++            }
++        }
++    }
++}
++
++private final class LandscapeHost: UIHostingController<Home> {
++    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
++    override var prefersStatusBarHidden: Bool { true }
++}
++
++/// main.c: the first screen, in a window of its own, until the player chooses. SDL runs main inside the app's run loop, so
++/// that loop is run from here, as SDL runs it for its own windows.
++@_cdecl("albw_ios_home")
++public func albwHome() -> Int32 {
++    var choice: Int32 = 0
++    let window = UIWindow(frame: UIScreen.main.bounds)
++    window.rootViewController = LandscapeHost(rootView: Home { choice = $0 })
++    window.makeKeyAndVisible()
++    while choice == 0 {
++        CFRunLoopRunInMode(.defaultMode, 1.0 / 60, true)
++        CFRunLoopRunInMode(CFRunLoopMode(RunLoop.Mode.tracking.rawValue as CFString), 0.002, true)
++    }
++    window.isHidden = true
++    return choice
++}
+diff --git a/native/runtime/kernel.c b/native/runtime/kernel.c
+index 5485ed0..564f801 100644
+--- a/native/runtime/kernel.c
++++ b/native/runtime/kernel.c
+@@ -37,6 +37,8 @@
+    (the homebrew menu started from the album has ~200 MiB in all): 4 MiB there. */
+ #ifdef __SWITCH__
+ #define GUEST_HOST_STACK (4u << 20)
++#elif defined(ALBW_IOS)   /* (little address space: cpu.h) */
++#define GUEST_HOST_STACK (16u << 20)
+ #else
+ #define GUEST_HOST_STACK (64u << 20)
+ #endif
+diff --git a/native/runtime/log.c b/native/runtime/log.c
+index 16090bf..a2df0b2 100644
+--- a/native/runtime/log.c
++++ b/native/runtime/log.c
+@@ -520,8 +520,13 @@ static void os_text(char *out, size_t n) {
+ #elif defined(__APPLE__)
+     char ver[64] = "", model[64] = ""; size_t a = sizeof ver, b = sizeof model;
+     if (sysctlbyname("kern.osproductversion", ver, &a, NULL, 0)) snprintf(ver, sizeof ver, "?");
+-    if (sysctlbyname("hw.model", model, &b, NULL, 0)) snprintf(model, sizeof model, "?");
+-    snprintf(out, n, "macOS %s on a %s", ver, model);
++#ifdef ALBW_IOS   /* (hw.model is the board there; hw.machine the model: iPhone16,1) */
++    const char *system = "iOS", *key = "hw.machine";
++#else
++    const char *system = "macOS", *key = "hw.model";
++#endif
++    if (sysctlbyname(key, model, &b, NULL, 0)) snprintf(model, sizeof model, "?");
++    snprintf(out, n, "%s %s on a %s", system, ver, model);
+ #else
+     char pretty[256] = "Linux", line[256], board[64] = "", vendor[64] = "";
+     FILE *f = fopen("/etc/os-release", "r");
+@@ -605,7 +610,7 @@ void log_start_lines(void) {
+ #elif defined(__SWITCH__)
+     snprintf(package, sizeof package, "the Switch's .nro");
+ #elif defined(__APPLE__)
+-    snprintf(package, sizeof package, "%s", source ? "built from source" : base && strstr(base, ".app/") ? "the macOS app" : "a macOS build");
++    snprintf(package, sizeof package, "%s", source ? "built from source" : base && strstr(base, ".app/") ? "the app" : "a macOS build");
+ #elif defined(_WIN32)
+     snprintf(package, sizeof package, "%s", source ? "built from source" : "the Windows release");
+ #else
+@@ -621,6 +626,8 @@ void log_start_lines(void) {
+             "Switch"
+ #elif defined(_WIN32)
+             "Windows"
++#elif defined(ALBW_IOS)
++            "iOS"
+ #elif defined(__APPLE__)
+             "macOS"
+ #else
+diff --git a/native/runtime/main.c b/native/runtime/main.c
+index cc3866a..da11b75 100644
+--- a/native/runtime/main.c
++++ b/native/runtime/main.c
+@@ -63,6 +63,13 @@
+ #ifdef __APPLE__
+ #include <sys/sysctl.h>
+ #endif
++#ifdef ALBW_IOS
++#include "ios.h"
++#include <SDL_hints.h>
++#include <SDL_messagebox.h>
++#include <SDL_filesystem.h>
++#include <SDL_main.h>   /* main is SDL_main there, which SDL's app delegate runs */
++#endif
+ #ifdef __SWITCH__
+ #include "nx.h"
+ #include "android.h"
+@@ -835,7 +842,7 @@ static void load_line(double seconds, unsigned game_frames, double frame_max_ms,
+             threads_busy, threads, limit);
+ }
+ 
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+ /* user/env.txt: test switches (PWR_..., one NAME=value a line, # comments), as a PC's environment would give them; a
+    phone or a Switch has no other way to set them */
+ static void user_env_file(void) {
+@@ -886,6 +893,44 @@ int main(int argc, char **argv) {   /* SDL_main */
+ #define main albw_main
+ #endif
+ 
++#ifdef ALBW_IOS
++/* iOS starts no second program either (the Switch's note below): the launcher, then the game in its window (video.c
++   video_keep_open). Restart and Quit end the app; the player opens it again. */
++static int albw_main(int argc, char **argv);
++int main(int argc, char **argv) {   /* SDL_main */
++    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
++    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");   /* a swipe from the edge is asked for twice */
++    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");     /* sound with the ringer switched off too */
++    setenv("ALBW_NATIVE_HOME", albw_ios_documents(), 1);
++    if (chdir(albw_ios_documents())) return 1;   /* the paths are user/..., as in the PC's folder */
++    mkdir("user", 0777);
++    log_start("user/logs");   /* this session's log (log.c), the launcher's lines in it too */
++    user_env_file();
++    const char *how = "the launcher was closed";
++    char *full[] = { argv[0], "--launcher" }, *direct[] = { argv[0], "--direct" };
++    const int choice = albw_ios_home();   /* ios_home.swift: Play, or the launcher with everything */
++    int r = albw_main(2, choice == ALBW_HOME_PLAY ? direct : full);
++    int failed = 0;
++    if (albw_ios_play_args(&argc, &argv)) {
++        extern void albw_overlay_launcher_done(void);
++        albw_overlay_launcher_done();
++        r = albw_main(argc, argv);   /* (it ends the program itself, unless it cannot start) */
++        how = "the game could not start";
++        failed = 1;
++    }
++    log_finish(how);
++    if (failed) {   /* why: the log's last lines */
++        char text[1024] = ""; char *log = log_read_text(log_path());
++        if (log) { const size_t n = strlen(log), keep = n > 700 ? 700 : n; snprintf(text, sizeof text, "%s", log + n - keep); free(log); }
++        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Le jeu n'a pas pu d\xC3\xA9marrer", text, NULL);
++    }
++    fflush(NULL);
++    _exit(r);
++}
++#undef main
++#define main albw_main
++#endif
++
+ #ifdef __SWITCH__
+ /* The Switch (nx.c) starts no second program, so the launcher (no arguments) and the game run one after the other in this
+    one: Play closes the launcher's window (albw_nx_play keeps the game's arguments), then the game opens its own. One log
+@@ -1007,6 +1052,12 @@ int main(int argc, char **argv) {
+         snprintf(module_path, sizeof module_path, "user/albw/recomp/albw_aot.dll");
+ #elif defined(__ANDROID__) || defined(__SWITCH__)
+         snprintf(module_path, sizeof module_path, "user/albw/recomp-android/libalbw_aot.so");   /* built on a PC (the Switch runs Android's) */
++#elif defined(ALBW_IOS)
++        {   /* inside the app, signed with it */
++            char *base = SDL_GetBasePath();
++            snprintf(module_path, sizeof module_path, "%sFrameworks/AlbwAot.framework/AlbwAot", base ? base : "");
++            SDL_free(base);
++        }
+ #elif defined(__APPLE__)
+         snprintf(module_path, sizeof module_path, "user/albw/recomp/libalbw_aot.dylib");
+ #else
+@@ -1061,7 +1112,12 @@ int main(int argc, char **argv) {
+ #ifdef __ANDROID__
+     module = albw_android_module(module);   /* to the app's private folder, where Android loads code from */
+ #endif
+-    if (rt_module_load(module, g_text_sha256)) return 1;
++    if (rt_module_load(module, g_text_sha256)) {
++#ifdef ALBW_IOS
++        albw_ios_module_refused(module);
++#endif
++        return 1;
++    }
+ #ifdef __SWITCH__
+     albw_nx_memory_line("the native code loaded");
+ #endif
+diff --git a/native/runtime/pica_vsgen.c b/native/runtime/pica_vsgen.c
+index be0115f..f9f484e 100644
+--- a/native/runtime/pica_vsgen.c
++++ b/native/runtime/pica_vsgen.c
+@@ -57,7 +57,9 @@ static int shaderc_load(void) {
+     if (sc_state >= 0) return sc_state;
+     sc_state = 0;
+     if (getenv("PWR_VK_NO_VSGEN")) return 0;
+-#ifdef __APPLE__
++#ifdef ALBW_IOS
++    const char *names[] = { "@executable_path/Frameworks/Shaderc.framework/Shaderc" };
++#elif defined(__APPLE__)
+     /* the app's own (Contents/Frameworks), else one the library path finds (a development build) */
+     const char *names[] = { "@executable_path/../Frameworks/libshaderc_shared.1.dylib", "libshaderc_shared.1.dylib", "libshaderc_shared.dylib" };
+ #else
+diff --git a/native/runtime/runtime.c b/native/runtime/runtime.c
+index 1ad0ad2..5b4649d 100644
+--- a/native/runtime/runtime.c
++++ b/native/runtime/runtime.c
+@@ -38,7 +38,7 @@ int rt_mem_init(void) {
+     g_mem = albw_nx_guest_memory(&size);
+     return g_mem ? 0 : -1;
+ #else
+-    void *p = mmap(NULL, (size_t)1 << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    void *p = mmap(NULL, (size_t)RT_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+     if (p == MAP_FAILED) return -1;
+     g_mem = p;
+     return 0;
+diff --git a/native/runtime/video.c b/native/runtime/video.c
+index 9c945da..79dec9f 100644
+--- a/native/runtime/video.c
++++ b/native/runtime/video.c
+@@ -299,7 +299,7 @@ static void display_line(void) {
+     if (d >= 0 && !SDL_GetDisplayDPI(d, &ddpi, NULL, NULL) && ddpi > 0) snprintf(dpi, sizeof dpi, ", %.0f%% scaling", ddpi / 96.f * 100.f);
+     const char *name = d >= 0 ? SDL_GetDisplayName(d) : NULL;
+     fprintf(stderr, "video: display: the window %s, %dx%d; the display %dx%d at %d Hz (%d of %d%s%s)%s; layout %s, window aspect %.2f\n",
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+             "the whole screen",
+ #else
+             opt_fs == 1 ? "borderless fullscreen" : opt_fs == 2 ? "exclusive fullscreen" : "windowed",
+@@ -307,7 +307,7 @@ static void display_line(void) {
+             ww, wh, dm.w, dm.h, dm.refresh_rate, d + 1, SDL_GetNumVideoDisplays(), name ? ": " : "", name ? name : "", dpi, layout_names[opt_layout], opt_window_aspect);
+ }
+ static void apply_fullscreen(void) {
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+     return;   /* always the whole screen there (video_init) */
+ #endif
+     SDL_SetWindowFullscreen(win, opt_fs == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : opt_fs == 2 ? SDL_WINDOW_FULLSCREEN : 0);
+@@ -317,14 +317,14 @@ static void apply_fullscreen(void) {
+    first, a small window with a blank title bar in the middle of the screen (2026-11-14, the user's video: "a flash"
+    as the game started from Steam) */
+ static Uint32 hidden_until_fullscreen(void) {
+-#if defined(__ANDROID__) || defined(__SWITCH__)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)
+     return 0;
+ #else
+     return opt_fs ? SDL_WINDOW_HIDDEN : 0;
+ #endif
+ }
+ static void show_fullscreen(void) {
+-#if !defined(__ANDROID__) && !defined(__SWITCH__)
++#if !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)
+     SDL_ShowWindow(win);
+     SDL_RaiseWindow(win);
+ #endif
+@@ -935,6 +935,9 @@ void video_explain(const char *log) {
+              "A Link Between Screens could not open its window: this device's Vulkan graphics driver could not show it.\n\n"
+              "Please report it at github.com/gminustwo/albs/issues with your device's name and the file named "
+              "below (in Android/data/io.github.gminustwo.albw/files/user).\n\n"
++#elif defined(ALBW_IOS)
++             "A Link Between Screens could not open its window: its Vulkan driver (MoltenVK, inside the app) could not "
++             "show one on this device.\n\n"
+ #elif defined(__APPLE__)
+              "A Link Between Screens could not open its window: its Vulkan driver (MoltenVK, inside the app) could not\n"
+              "show one. It needs a Mac with Apple Silicon (M1 or newer) and macOS 13 or newer.\n\n"
+@@ -1074,6 +1077,8 @@ static int vk_open(int win_w, int win_h, int probe) {
+     stage_set(STAGE_MAIN, "opening the window");
+ #ifdef __ANDROID__
+     const Uint32 win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN;   /* the whole screen, without the system bars */
++#elif defined(ALBW_IOS)
++    const Uint32 win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;   /* the whole screen, its own pixels */
+ #elif defined(__APPLE__)
+     /* a Retina display's own pixels (the drawable is then larger than the window; input and the overlay map between them) */
+     const Uint32 win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+@@ -1464,18 +1469,34 @@ static void pad_thread_start(void) {}
+ static void pad_thread_stop(void) {}
+ #endif
+ 
+-#ifdef __SWITCH__
++#ifdef ALBW_IOS
++/* iOS refuses the GPU to an app in the background, which loses the Vulkan device: the queue is held from just before the
++   app leaves the screen until it is back, so the GX thread waits, and video_frame draws nothing. SDL calls this on the
++   main thread as it reads its events, where that thread never holds the queue. */
++static int in_background;
++static int SDLCALL background_watch(void *unused, SDL_Event *e) {
++    (void)unused;
++    if (e->type == SDL_APP_WILLENTERBACKGROUND && !in_background && dev) { queue_acquire(); vk_wait_device(dev); in_background = 1; }
++    else if (e->type == SDL_APP_DIDENTERFOREGROUND && in_background) { in_background = 0; queue_release(); }
++    return 1;
++}
++#endif
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+ /* The launcher's Play: its window and OpenGL contexts stay open for the game, which runs next in the same program
+    (main.c). Closed and opened again, some of the memory given back still belonged to the graphics driver (the 3DS's
+    memory could not be mapped from it: 0xd401), and the new contexts' shaders could not be read (2026-12-19, in Eden). */
+ static int handed_over;
+-void video_keep_open(void) { handed_over = use_gl && win; }
++void video_keep_open(void) { handed_over = win != NULL; }
+ #endif
+ int video_init(int scale) {
+-#ifdef __SWITCH__
++#ifdef ALBW_IOS
++    { static int watched; if (!watched++) SDL_AddEventWatch(background_watch, NULL); }
++#endif
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+     if (handed_over) {
+         handed_over = 0;
+         gl_interval();
++        if (swap) recreate_swapchain();   /* (its V-Sync) */
+         if (opt_res_match) { int w, h; drawable_size(&w, &h); match_resolution(w, h); }   /* --resolution=0 */
+         fprintf(stderr, "video: the launcher's window taken over\n");
+         display_line();
+@@ -2782,6 +2803,9 @@ int video_frame(void) {
+         if (m) { static char shown[64]; snprintf(shown, sizeof shown, "%s", m); toast_text = shown; toast_until = now_s() + 2.0; toast_dirty = 1; }
+     }
+ 
++#ifdef ALBW_IOS
++    if (in_background) { SDL_Delay(20); return 1; }
++#endif
+ #ifdef __ANDROID__
+     bottom_update();   /* (before an early return: the app may wait for the bottom output to let go of its surface) */
+ #endif
+@@ -3179,7 +3203,7 @@ VkResult video_queue_submit(uint32_t n, const VkCommandBuffer *cbs, VkFence f) {
+ }
+ 
+ void video_shutdown(void) {
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) || defined(ALBW_IOS)
+     if (handed_over) return;   /* (the game takes the window over) */
+ #endif
+     safe_end();
+diff --git a/src/albw/overlay.cpp b/src/albw/overlay.cpp
+index 61f1946..701152e 100644
+--- a/src/albw/overlay.cpp
++++ b/src/albw/overlay.cpp
+@@ -2551,7 +2551,7 @@ void Overlay::DrawMenu(float scale, bool appearing) {
+     };
+     // alinkbetweenscreens's Skip the launcher (PlayerSettings::skip_launcher): the launcher's, under Play (not in the Android app)
+     const auto skip_row = [&] {
+-#if defined(ALBW_NATIVE) && !defined(__ANDROID__) && !defined(__SWITCH__)   // (the Switch's game cannot go back to it)
++#if defined(ALBW_NATIVE) && !defined(__ANDROID__) && !defined(__SWITCH__) && !defined(ALBW_IOS)   // (the Switch's game cannot go back to it)
+         row("Skip the launcher");
+         player_changed |= OnOff("##skiplauncher", &p.skip_launcher);
+         Note("From the next start, A Link Between Screens goes straight into the game. Quit to the launcher in the game's menu "
+@@ -2608,7 +2608,7 @@ void Overlay::DrawMenu(float scale, bool appearing) {
+             }
+             row("Volume");
+             emulator_changed |= ImGui::SliderInt("##volume", &e.volume, 0, 100, "%d%%");
+-#if defined(ALBW_NATIVE) && !defined(__ANDROID__)
++#if defined(ALBW_NATIVE) && !defined(__ANDROID__) && !defined(ALBW_IOS)
+             // alinkbetweenscreens: Discord Rich Presence (runtime/albw/discord.cpp), on and off at once
+             row("Discord Rich Presence");
+             player_changed |= OnOff("##discord", &p.discord_presence);
+@@ -3397,6 +3397,14 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
+                  "its user/albw folder) to the SD card's switch/alinkbetweenscreens/user/albw folder, then start A Link Between Screens again.");
+             ImGui::PopTextWrapPos();
+         }
++#elif defined(ALBW_IOS)
++        if (l.code != Code::Ready) {
++            ImGui::PushTextWrapPos(0.f);
++            Note("iOS runs only code that was signed with the app, so the native code is built on a computer: run iphone.py "
++                 "from the iPhone kit there with this same game file, then install the .ipa it makes over this app. Your "
++                 "saves and settings stay.");
++            ImGui::PopTextWrapPos();
++        }
+ #else
+         if (l.code != Code::Ready) {
+             ImGui::PushTextWrapPos(0.f);
+@@ -3563,7 +3571,7 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
+                 Act(OverlayAction::Kind::LauncherImportCancel);
+             }
+         } else {
+-#if defined(__ANDROID__) || defined(__SWITCH__)   // alinkbetweenscreens's Android app: no dialogs or folders to open; Find saves looks in the user folder (#76)
++#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALBW_IOS)   // alinkbetweenscreens's Android app: no dialogs or folders to open; Find saves looks in the user folder (#76)
+             ImGui::BeginDisabled(l.saves == Saves::Searching);
+             if (ImGui::Button("Find saves###saves_a", {-FLT_MIN, 0.f})) {
+                 Act(OverlayAction::Kind::LauncherImportSaves);
+@@ -3592,9 +3600,11 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
+                 ImGui::TextColored(bad, "%s", l.saves_note.c_str());
+             } else if (l.saves == Saves::Searching) {
+                 Note(l.saves_note.c_str());
++#ifndef ALBW_IOS
+             } else if (l.can_browse) {
+                 Note("From a 3DS (a Checkpoint or JKSM backup), an emulator (Citra, Lime3DS, Azahar) or albw-native: "
+                      "choose the folder they are in.");
++#endif
+             } else {
+ #ifdef __ANDROID__
+                 Note("From a 3DS (a Checkpoint or JKSM backup) or another emulator (Azahar, Citra, Lime3DS): copy "
+@@ -3602,6 +3612,9 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
+ #elif defined(__SWITCH__)
+                 Note("From a 3DS (a Checkpoint or JKSM backup) or another emulator (Azahar, Citra, Lime3DS): copy "
+                      "its save folder anywhere into switch/alinkbetweenscreens/user on the SD card, then Find saves.");
++#elif defined(ALBW_IOS)
++                Note("From a 3DS (a Checkpoint or JKSM backup) or another emulator (Azahar, Citra, Lime3DS): copy "
++                     "its save folder into this app's user folder with the Files app, then Find saves.");
+ #else
+                 Note(("From a 3DS or another emulator: copy its profile0, profile1 and profile2 folders into " +
+                       l.saves_folder + ".").c_str());
+diff --git a/tools/albw/recomp/build_module.py b/tools/albw/recomp/build_module.py
+index 074fe22..4fa11cc 100644
+--- a/tools/albw/recomp/build_module.py
++++ b/tools/albw/recomp/build_module.py
+@@ -35,7 +35,9 @@ Options:
+                    Android app, cross-compiled with the kit's Zig into <user>/albw/recomp-android/
+                    (the generated code is the same; aot_runtime.h's SSE intrinsics come from
+                    src/core/arm/albw_aot/a64/ there, on AArch64's FPCR). On a Mac (Apple Silicon)
+-                   host is AArch64 too: libalbw_aot.dylib, with the same a64/ intrinsics
++                   host is AArch64 too: libalbw_aot.dylib, with the same a64/ intrinsics.
++                   ios-arm64: libalbw_aot.dylib for the iPhone and iPad app, into
++                   <user>/albw/recomp-ios/ (tools/package/iphone.py puts it into the app)
+ 
+ Output protocol for the launcher (stdout, one per line): "@step <n> <count> <text>",
+ "@progress <done> <total>", "@done <json>", "@error <text>". Everything else is log.
+@@ -104,6 +106,8 @@ LINUX_A64 = HOST_A64 and not WINDOWS and not MACOS
+ LIBRARY = 'albw_aot.dll' if WINDOWS else 'libalbw_aot.dylib' if MACOS else 'libalbw_aot.so'
+ NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW
+ ANDROID = 'android-arm64'
++IOS = 'ios-arm64'
++IOS_MIN = 16  # the app's minimum (tools/package/ios.sh)
+ # The C library functions the Android library may call, for the stand-in libc.so it links against
+ # (Android's own libc.so provides them when the app loads it).
+ ANDROID_LIBC = ['memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strncmp', 'strcmp', 'malloc', 'calloc',
+@@ -123,8 +127,8 @@ def log(text):
+ 
+ 
+ def uses_a64(target='host'):
+-    """The library is AArch64 code with a64/'s intrinsics: the Android app's, or a Mac's own."""
+-    return target == ANDROID or (target == 'host' and HOST_A64)
++    """The library is AArch64 code with a64/'s intrinsics: the Android or iOS app's, or a Mac's own."""
++    return target in (ANDROID, IOS) or (target == 'host' and HOST_A64)
+ 
+ 
+ def runtime_sha256(target='host'):
+@@ -155,6 +159,7 @@ class Compiler:
+         self.zig = None
+         self.cache = None
+         self.android = getattr(args, 'target', 'host') == ANDROID
++        self.ios = getattr(args, 'target', 'host') == IOS
+         self.a64 = uses_a64(getattr(args, 'target', 'host'))
+         # Each parallel compile gets its own Zig cache: many at once in one cache sometimes
+         # failed with exit code 5 (access denied) and no message on Windows.
+@@ -188,7 +193,7 @@ class Compiler:
+         if LINUX_A64 and not self.android:
+             # Any 64-bit ARM Linux system (ARMv8.0) with glibc 2.28 or newer, as alinkbetweenscreens itself
+             self.target = ['-target', 'aarch64-linux-gnu.2.28', '-mcpu=generic'] if self.zig else ['-march=armv8-a']
+-        if MACOS and not self.android:
++        if MACOS and not self.android and not self.ios:
+             # Any Apple Silicon Mac (M1 or newer) on macOS 13 or newer, as alinkbetweenscreens itself
+             self.target = (['-target', 'aarch64-macos.13.0', '-mcpu=apple_m1'] if self.zig else
+                            ['-arch', 'arm64', '-mmacosx-version-min=13.0', '-mcpu=apple-m1'])
+@@ -198,6 +203,12 @@ class Compiler:
+             if not self.zig:
+                 raise BuildError('The Android build needs the kit\'s Zig: download the build tools in the launcher.')
+             self.target = ['-target', 'aarch64-linux-musl', '-mcpu=generic']
++        if self.ios:
++            # Any iPhone or iPad with an A12 or newer. Built as a Mac library, which Zig can make on any system without
++            # Apple's SDK: it calls only libSystem's memcpy-like functions, the same on iOS, and mark_ios then marks it.
++            if not self.zig:
++                raise BuildError('The iOS build needs the kit\'s Zig (tools/package/iphone.py downloads it).')
++            self.target = ['-target', 'aarch64-macos.13.0', '-mcpu=apple_a12']
+ 
+     def version(self):
+         try:
+@@ -214,7 +225,7 @@ class Compiler:
+              '-DALBW_AOT_SHARED', '-I', str(RUNTIME)]
+         if self.android:
+             flags += ['-fno-threadsafe-statics', '-fno-stack-protector']   # no C++ runtime there
+-        if not WINDOWS or self.android:
++        if not WINDOWS or self.android or self.ios:
+             flags.append('-fPIC')
+         return flags
+ 
+@@ -260,12 +271,16 @@ class Compiler:
+                     str(stub / 'libc.so')]
+         if not self.zig and WINDOWS:
+             cmd += ['-static-libgcc', '-static-libstdc++']
+-        if MACOS and not self.android:
++        if self.ios or (MACOS and not self.android):
+             # Only libSystem: the library calls memcpy-like functions and no C++ library (no exceptions or RTTI)
+-            cmd += ['-nostdlib++', '-Wl,-install_name,@rpath/' + LIBRARY]
++            cmd += ['-nostdlib++', '-Wl,-install_name,@rpath/' + ('AlbwAot.framework/AlbwAot' if self.ios else LIBRARY)]
++        if self.ios:
++            cmd += ['-Wl,-headerpad,0x1000']   # room for what signing programs add
+         result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(cwd), creationflags=NO_WINDOW)
+         if result.returncode != 0:
+             raise BuildError('Linking failed:\n%s' % (result.stderr or result.stdout)[-4000:])
++        if self.ios:
++            mark_ios(out)
+         # Zig also writes an import library and debug symbols beside it: not needed.
+         for leftover in list(out.parent.glob('*.lib')) + list(out.parent.glob('*.pdb')):
+             leftover.unlink()
+@@ -281,6 +296,66 @@ class Compiler:
+                                if self.zig else [])
+ 
+ 
++def mark_ios(library):
++    """Makes a thin arm64 Mac library an iOS one, laid out as Apple's linker lays one out. iOS refuses others ("code
++    signature invalid", errno 1, whatever their signature):
++      - its LC_BUILD_VERSION names iOS and a current SDK;
++      - LC_LOAD_DYLINKER, a program's, which Zig puts in libraries too, goes;
++      - the linker's own signature goes: it no longer fits, and signing programs may keep parts of the one they find;
++      - each segment ends at the end of a page."""
++    data = bytearray(library.read_bytes())
++    magic, cpu, _, kind, commands, commands_size, _, _ = struct.unpack_from('<8I', data)
++    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 6):  # MH_MAGIC_64, CPU_TYPE_ARM64, MH_DYLIB
++        raise BuildError('The linker did not make an arm64 library.')
++    page = 0x4000
++    at, kept, marked, signature, linkedit, strings = 32, [], 0, None, None, None
++    for _ in range(commands):
++        command, size = struct.unpack_from('<2I', data, at)
++        body = bytearray(data[at:at + size])
++        at += size
++        if command == 0x1D:  # LC_CODE_SIGNATURE
++            signature = struct.unpack_from('<I', body, 8)[0]
++            continue
++        if command == 0xE:  # LC_LOAD_DYLINKER
++            continue
++        if command == 0x32:  # LC_BUILD_VERSION: platform (2: iOS), minos, sdk
++            struct.pack_into('<3I', body, 8, 2, IOS_MIN << 16, 26 << 16)
++            marked += 1
++        elif command == 0x2:  # LC_SYMTAB
++            strings = sum(struct.unpack_from('<2I', body, 16))
++        elif command == 0xC:  # LC_LOAD_DYLIB
++            name = bytes(body[struct.unpack_from('<I', body, 8)[0]:]).split(b'\0')[0].decode()
++            if name != '/usr/lib/libSystem.B.dylib':
++                raise BuildError('The native code needs a library iOS may not have: %s' % name)
++        elif command == 0x19:  # LC_SEGMENT_64: vmaddr, vmsize, fileoff, filesize
++            address, memory, offset, filed = struct.unpack_from('<4Q', body, 24)
++            if address % page or offset % page:
++                raise BuildError('The linker laid the library out for smaller pages than iOS has.')
++            if bytes(body[8:24]).rstrip(b'\0') == b'__LINKEDIT':
++                linkedit = (body, offset)
++            elif filed:
++                end = (offset + filed + page - 1) & -page   # (up to the next segment: the linker left the rest of the page)
++                if end > len(data) or any(data[offset + filed:end]):
++                    raise BuildError('The linker laid the library out in a way iOS does not take.')
++                memory = max((memory + page - 1) & -page, end - offset)
++                struct.pack_into('<4Q', body, 24, address, memory, offset, end - offset)
++            else:
++                struct.pack_into('<Q', body, 32, (memory + page - 1) & -page)
++        kept.append(body)
++    end = len(data) if signature is None else signature
++    # the string table comes last, up to the signature's 16-byte alignment: signing programs need that end exact
++    if marked != 1 or linkedit is None or strings is None or not 0 <= end - strings < 16:
++        raise BuildError('The linker laid the library out in a way that cannot be signed.')
++    del data[strings:]
++    body, offset = linkedit
++    struct.pack_into('<Q', body, 32, (strings - offset + page - 1) & -page)
++    struct.pack_into('<Q', body, 48, strings - offset)
++    table = b''.join(kept)
++    data[32:32 + commands_size] = table + bytes(commands_size - len(table))
++    struct.pack_into('<2I', data, 16, len(kept), len(table))
++    library.write_bytes(data)
++
++
+ def kit_zig(kit):
+     if not kit:
+         return None
+@@ -347,7 +422,7 @@ def compile_all(work, compiler, jobs):
+     generated = work / 'generated'
+     objects = work / 'obj'
+     objects.mkdir(parents=True, exist_ok=True)
+-    runtime_hash = runtime_sha256(ANDROID if compiler.android else 'host')
++    runtime_hash = runtime_sha256(IOS if compiler.ios else ANDROID if compiler.android else 'host')
+     sources = sorted(generated.glob('aot_*.cpp')) + [RUNTIME / 'aot_module.cpp']
+     # Objects are reused when their source and the flags are unchanged.
+     stamp = json.dumps({'cmd': compiler.command, 'flags': compiler.flags(), 'runtime': runtime_hash,
+@@ -407,8 +482,8 @@ def compile_all(work, compiler, jobs):
+ 
+ 
+ def install(work, user, compiler, objects, stats, args, started):
+-    out_dir = user / 'albw' / ('recomp-android' if compiler.android else 'recomp')
+-    library = 'libalbw_aot.so' if compiler.android else LIBRARY
++    out_dir = user / 'albw' / ('recomp-ios' if compiler.ios else 'recomp-android' if compiler.android else 'recomp')
++    library = 'libalbw_aot.dylib' if compiler.ios else 'libalbw_aot.so' if compiler.android else LIBRARY
+     out_dir.mkdir(parents=True, exist_ok=True)
+     temporary = work / ('new-' + library)
+     if temporary.exists():
+@@ -419,7 +494,7 @@ def install(work, user, compiler, objects, stats, args, started):
+         os.replace(temporary, target)
+     except PermissionError:
+         raise BuildError('The game is still using the recompiled code: stop the game and build again.')
+-    kind = ANDROID if compiler.android else 'host'
++    kind = IOS if compiler.ios else ANDROID if compiler.android else 'host'
+     info = {
+         'port_version': args.port_version or '',
+         'target': kind,
+@@ -461,7 +536,7 @@ def build(args):
+     started = time.time()
+     raise_fd_limit()
+     user = pathlib.Path(args.user).resolve()
+-    work = user / 'albw' / ('recomp-build-android' if args.target == ANDROID else 'recomp-build')
++    work = user / 'albw' / ('recomp-build-ios' if args.target == IOS else 'recomp-build-android' if args.target == ANDROID else 'recomp-build')
+     compiler = Compiler(args)
+     log('Compiler: %s' % ' '.join(compiler.command))
+     extras = [pathlib.Path(p) for p in args.extra if pathlib.Path(p).is_file()]
+@@ -556,7 +631,7 @@ def main():
+     parser.add_argument('--extra', action='append', default=[])
+     parser.add_argument('--port-version')
+     parser.add_argument('--keep-work', action='store_true')
+-    parser.add_argument('--target', choices=['host', ANDROID], default='host')
++    parser.add_argument('--target', choices=['host', ANDROID, IOS], default='host')
+     parser.add_argument('--setup-kit')
+     parser.add_argument('--zig-archive')
+     parser.add_argument('--wheel')
+diff --git a/tools/package/INSTALLER.bat b/tools/package/INSTALLER.bat
+new file mode 100644
+index 0000000..0572647
+--- /dev/null
++++ b/tools/package/INSTALLER.bat
+@@ -0,0 +1,25 @@
++@echo off
++rem Double-click: makes the iPhone app from your own copy of the game (iphone.py), with a small Python fetched the first time.
++setlocal
++title A Link Between Screens - iPhone
++set "DATA=%LOCALAPPDATA%\albs-iphone"
++set "PY=%DATA%\python\python.exe"
++if not exist "%~dp0iphone.py" (
++  echo Decompresse d'abord tout le dossier du zip, puis relance INSTALLER.bat.
++  goto end
++)
++if exist "%PY%" goto run
++echo Premiere fois : telechargement de Python...
++mkdir "%DATA%\python" 2>nul
++powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol='Tls12'; $z=\"$env:DATA\python.zip\"; Invoke-WebRequest -UseBasicParsing 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile $z; if ((Get-FileHash $z -Algorithm SHA256).Hash -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3') { throw 'Python: SHA-256' }; Expand-Archive -LiteralPath $z -DestinationPath \"$env:DATA\python\" -Force; Remove-Item $z"
++if errorlevel 1 (
++  rmdir /s /q "%DATA%\python" 2>nul
++  echo Le telechargement a echoue. Verifie ta connexion, puis relance.
++  goto end
++)
++:run
++"%PY%" "%~dp0iphone.py" %*
++if errorlevel 1 echo Ca n'a pas marche. Envoie une capture de cette fenetre.
++:end
++echo.
++pause
+diff --git a/tools/package/ios.sh b/tools/package/ios.sh
+new file mode 100755
+index 0000000..7407e5b
+--- /dev/null
++++ b/tools/package/ios.sh
+@@ -0,0 +1,107 @@
++#!/bin/bash
++# Builds the iPhone and iPad app on a Mac with Xcode: dist/alinkbetweenscreens-<version>-iphone-kit.zip, which holds the
++# app without a game (an unsigned .ipa), iphone.py, which puts the player's own native code into it, and the recompiler.
++#   tools/package/ios.sh [build folder]
++# Needs cmake, ninja and glslc (Homebrew: cmake ninja shaderc), and these:
++#   ALBW_SDL2_SOURCE, ALBW_ZSTD_SOURCE, ALBW_PNG_SOURCE   the sources of SDL 2, zstd and libpng (built statically)
++#   MOLTENVK         MoltenVK's release folder (KhronosGroup/MoltenVK's MoltenVK-ios.tar, unpacked: MoltenVK/)
++#   SHADERC_SOURCE   google/shaderc's source, after its utils/git-sync-deps
++# No game code or data goes in. .github/workflows/ios.yml runs it.
++set -euo pipefail
++root="$(cd "$(dirname "$0")/../.." && pwd)"
++build="${1:-$root/build-ios}"
++min=16.0   # build_module.py IOS_MIN
++: "${ALBW_SDL2_SOURCE:?}" "${ALBW_ZSTD_SOURCE:?}" "${ALBW_PNG_SOURCE:?}" "${MOLTENVK:?}" "${SHADERC_SOURCE:?}"
++version="$(sed -n 's/^set(ALBW_NATIVE_VERSION "\([^"]*\)").*/\1/p' "$root/native/CMakeLists.txt" | tr -d '\r')"
++glslc="$(command -v glslc)"
++mvk_lib="$(find "$MOLTENVK" -path '*ios-arm64/libMoltenVK.a' | head -1)"
++[ -f "$mvk_lib" ] || { echo "no static iOS MoltenVK in $MOLTENVK" >&2; exit 1; }
++ios=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_SYSROOT=iphoneos
++     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$min -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
++
++cmake -S "$SHADERC_SOURCE" -B "$build/shaderc" "${ios[@]}" -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON \
++      -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSPIRV_SKIP_EXECUTABLES=ON
++ninja -C "$build/shaderc" shaderc_shared
++cmake -S "$root/native" -B "$build/app" "${ios[@]}" -DGLSLC="$glslc" \
++      -DALBW_SDL2_SOURCE="$ALBW_SDL2_SOURCE" -DALBW_ZSTD_SOURCE="$ALBW_ZSTD_SOURCE" -DALBW_PNG_SOURCE="$ALBW_PNG_SOURCE" \
++      -DVulkan_LIBRARY="$mvk_lib" -DVulkan_INCLUDE_DIR="$MOLTENVK/MoltenVK/include"
++ninja -C "$build/app" alinkbetweenscreens
++
++payload="$build/ipa/Payload"
++app="$payload/alinkbetweenscreens.app"
++rm -rf "$build/ipa"
++mkdir -p "$app/Frameworks" "$app/sysdata" "$app/licenses"
++cp "$build/app/alinkbetweenscreens" "$app/"
++nm -gU "$app/alinkbetweenscreens" | grep ' _vkGetInstanceProcAddr$' >/dev/null || { echo "SDL would not find MoltenVK in the program" >&2; exit 1; }
++shaderc="$app/Frameworks/Shaderc.framework"   # a framework, as the native code's (iphone.py): signing programs always sign those
++mkdir -p "$shaderc"
++cp -L "$build/shaderc/libshaderc/libshaderc_shared.1.dylib" "$shaderc/Shaderc"
++install_name_tool -id @rpath/Shaderc.framework/Shaderc "$shaderc/Shaderc"
++python3 -c "import sys; sys.path.insert(0, '$root/tools/package'); import iphone; print(iphone.FRAMEWORK.replace('AlbwAot', 'Shaderc').replace('albw.aot', 'albw.shaderc'), end='')" > "$shaderc/Info.plist"
++plutil -lint "$shaderc/Info.plist"
++for f in "$app/alinkbetweenscreens" "$shaderc/Shaderc"; do
++  outside="$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -v -E '^(@rpath/|/usr/lib/|/System/Library/)' || true)"
++  [ -z "$outside" ] || { echo "$f loads a library outside the app or the system: $outside" >&2; exit 1; }
++done
++cp "$root"/externals/open_source_archives/*.romfs "$app/sysdata/"
++cp "$root/externals/open_source_archives/OFL-Montserrat.txt" "$app/licenses/OFL-Montserrat.txt"
++cp "$root/native/LICENSE" "$app/licenses/GPL-3.0.txt"
++cp "$root/license.txt" "$app/licenses/GPL-2.0.txt"
++cp "$root/externals/albw-imgui/LICENSE.txt" "$app/licenses/Dear-ImGui.txt"
++cp "$root/native/runtime/shaders/fsr/LICENSE-AMD-FidelityFX.txt" "$app/licenses/AMD-FidelityFX.txt"
++cp "$root/native/third_party/albw-native/LICENSE" "$app/licenses/albw-native.txt"
++cp "$ALBW_SDL2_SOURCE/LICENSE.txt" "$app/licenses/SDL2.txt"
++cp "$ALBW_ZSTD_SOURCE/LICENSE" "$app/licenses/zstd.txt"
++cp "$ALBW_PNG_SOURCE/LICENSE" "$app/licenses/libpng.txt"
++cp "$MOLTENVK/LICENSE" "$app/licenses/MoltenVK.txt"
++cp "$SHADERC_SOURCE/LICENSE" "$app/licenses/shaderc.txt"
++for s in 120 180 152 167; do sips -z $s $s "$root/tools/package/alinkbetweenscreens.png" --out "$app/icon-$s.png" >/dev/null; done
++cat > "$app/Info.plist" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++  <key>CFBundleDevelopmentRegion</key><string>en</string>
++  <key>CFBundleExecutable</key><string>alinkbetweenscreens</string>
++  <key>CFBundleIdentifier</key><string>io.github.gminustwo.albw</string>
++  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
++  <key>CFBundleName</key><string>Link Between Screens</string>
++  <key>CFBundleDisplayName</key><string>Between Screens</string>
++  <key>CFBundlePackageType</key><string>APPL</string>
++  <key>CFBundleShortVersionString</key><string>$version</string>
++  <key>CFBundleVersion</key><string>$version</string>
++  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
++  <key>CFBundleIconFiles</key><array><string>icon-120.png</string><string>icon-180.png</string><string>icon-152.png</string><string>icon-167.png</string></array>
++  <key>MinimumOSVersion</key><string>$min</string>
++  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
++  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
++  <key>UILaunchScreen</key><dict/>
++  <key>UIRequiresFullScreen</key><true/>
++  <key>UIStatusBarHidden</key><true/>
++  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
++  <key>CADisableMinimumFrameDurationOnPhone</key><true/>
++  <key>GCSupportsControllerUserInteraction</key><true/>
++  <key>UIApplicationSupportsIndirectInputEvents</key><true/>
++  <key>UIFileSharingEnabled</key><true/>
++  <key>LSSupportsOpeningDocumentsInPlace</key><true/>
++  <key>NSLocalNetworkUsageDescription</key><string>Co-op on your network, and save sync with your own server.</string>
++</dict>
++</plist>
++EOF
++plutil -lint "$app/Info.plist"
++
++kit="$build/iphone-kit"
++rm -rf "$kit"; mkdir -p "$kit"
++(cd "$build/ipa" && zip -qry "$kit/alinkbetweenscreens-$version.ipa" Payload)
++cp "$root/tools/package/iphone.py" "$kit/"
++tr -d '\r' < "$root/tools/package/INSTALLER.bat" | awk '{printf "%s\r\n", $0}' > "$kit/INSTALLER.bat"   # (cmd wants CRLF)
++grep -v '^#' "$root/tools/albw/recomp/bundle_files.txt" | tr -d '\r' | while read -r file; do
++  [ -n "$file" ] || continue
++  mkdir -p "$kit/recomp/$(dirname "$file")"
++  cp "$root/$file" "$kit/recomp/$file"
++done
++mkdir -p "$root/dist"
++out="$root/dist/alinkbetweenscreens-$version-iphone-kit.zip"
++rm -f "$out"
++(cd "$kit" && zip -qry "$out" .)
++ls -la "$out"
+diff --git a/tools/package/ios_home_preview.sh b/tools/package/ios_home_preview.sh
+new file mode 100755
+index 0000000..511b90e
+--- /dev/null
++++ b/tools/package/ios_home_preview.sh
+@@ -0,0 +1,76 @@
++#!/bin/bash
++# Pictures of the iPhone app's first screen (native/runtime/ios_home.swift) from the iOS simulator, with made-up settings
++# and a made-up failed session: no game, SDL or graphics driver. On a Mac with Xcode.
++#   tools/package/ios_home_preview.sh <folder for the pictures>
++set -euo pipefail
++root="$(cd "$(dirname "$0")/../.." && pwd)"
++out="$1"; mkdir -p "$out"
++work="$(mktemp -d)"; app="$work/Preview.app"; mkdir -p "$app"
++cat > "$work/fake.c" <<'C'
++#include "ios.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++static void put(const char *dir, const char *name, const char *text) {
++    char p[2048]; snprintf(p, sizeof p, "%s/%s", dir, name);
++    FILE *f = fopen(p, "w"); if (f) { fputs(text, f); fclose(f); }
++}
++const char *albw_ios_documents(void) {
++    static char d[1024], p[1200];
++    if (!d[0]) {
++        snprintf(d, sizeof d, "%s/Documents", getenv("HOME"));
++        snprintf(p, sizeof p, "%s/user", d); mkdir(p, 0755);
++        snprintf(p, sizeof p, "%s/user/logs", d); mkdir(p, 0755);
++        put(p, "a_1.log", "start: options: --play\nnative: cannot reserve guest address space\nexit: the session ended (the game could not start) after 0:00:02\n");
++        put(p, "a_2.log", "start\n");
++    }
++    return d;
++}
++int albw_ios_ready(char *note, size_t n) { snprintf(note, n, "%s", ""); return 1; }
++double albw_ios_number(const char *s, const char *k, double f) { (void)s; (void)k; return f; }
++void albw_ios_set_number(const char *s, const char *k, double v) { (void)s; (void)k; (void)v; }
++int albw_ios_flag(const char *s, const char *k, int f) { (void)s; (void)k; return f; }
++void albw_ios_set_flag(const char *s, const char *k, int v) { (void)s; (void)k; (void)v; }
++void albw_ios_set_text(const char *s, const char *k, const char *v) { (void)s; (void)k; (void)v; }
++int albw_ios_text_is(const char *s, const char *k, const char *v, const char *f) { (void)s; (void)k; return !strcmp(v, f); }
++void albw_ios_open_folder(const char *p) { (void)p; }
++C
++cat > "$work/main.swift" <<'S'
++import UIKit
++final class App: UIResponder, UIApplicationDelegate {
++    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
++        perform(#selector(run), with: nil, afterDelay: 0)   // as SDL starts main
++        return true
++    }
++    @objc func run() { exit(albwHome()) }
++}
++UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(App.self))
++S
++target=arm64-apple-ios16.0-simulator
++xcrun -sdk iphonesimulator clang -target $target -I "$root/native/runtime" -c "$work/fake.c" -o "$work/fake.o"
++xcrun -sdk iphonesimulator swiftc -target $target -swift-version 5 -import-objc-header "$root/native/runtime/ios.h" \
++      "$root/native/runtime/ios_home.swift" "$work/main.swift" "$work/fake.o" -o "$app/Preview"
++cat > "$app/Info.plist" <<'P'
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleExecutable</key><string>Preview</string><key>CFBundleIdentifier</key><string>albs.preview</string>
++<key>CFBundleName</key><string>Preview</string><key>CFBundlePackageType</key><string>APPL</string>
++<key>CFBundleShortVersionString</key><string>1</string><key>CFBundleVersion</key><string>1</string>
++<key>MinimumOSVersion</key><string>16.0</string><key>UILaunchScreen</key><dict/><key>UIStatusBarHidden</key><true/>
++<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeRight</string></array>
++</dict></plist>
++P
++codesign --force --sign - "$app"
++phone="$(xcrun simctl list devices available | grep -E '^ +iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/' | tail -1)"
++xcrun simctl boot "$phone" || true
++xcrun simctl bootstatus "$phone" -b >/dev/null
++xcrun simctl install "$phone" "$app"
++for screen in home settings; do
++  xcrun simctl launch --terminate-running-process "$phone" albs.preview -screen $screen
++  sleep 8
++  xcrun simctl io "$phone" screenshot "$out/$screen.png"
++  xcrun simctl spawn "$phone" launchctl list | grep albs.preview >/dev/null || { echo "the $screen screen ended by itself" >&2; exit 1; }
++done
++xcrun simctl shutdown "$phone"
+diff --git a/tools/package/iphone.py b/tools/package/iphone.py
+new file mode 100644
+index 0000000..36d0fa5
+--- /dev/null
++++ b/tools/package/iphone.py
+@@ -0,0 +1,187 @@
++"""Makes the iPhone app that plays your own copy of the game. On Windows: double-click INSTALLER.bat. On a Mac or Linux:
++
++    python3 iphone.py                     finds the game file in the usual folders, or asks for it
++    python iphone.py <game file> [--app <the app without a game, .ipa>]
++
++iOS runs only code that was signed with the app, so the game's code cannot be built on the phone. This builds it here
++from your decrypted dump (.3ds, .cci or .cxi), a few minutes, once, and puts it and the game file into a copy of the
++app beside this script: alinkbetweenscreens-iphone.ipa. Sign and install that one with a sideloading program. It holds
++your game: keep it for yourself.
++
++Needs Python 3.9 or newer and, the first time, the internet (Zig and capstone from PyPI, about 100 MB, kept for the next time).
++"""
++import argparse
++import hashlib
++import io
++import json
++import os
++import pathlib
++import platform
++import shutil
++import struct
++import subprocess
++import sys
++import urllib.request
++import webbrowser
++import zipfile
++
++HERE = pathlib.Path(__file__).resolve().parent
++# recomp/ beside this script in the iPhone kit (tools/package/ios.sh), the source tree otherwise
++SOURCES = HERE / 'recomp' if (HERE / 'recomp').is_dir() else HERE.parents[1]
++OUTPUT = 'alinkbetweenscreens-iphone.ipa'
++PACKAGES = {'ziglang': '0.15.2', 'capstone': '5.0.9'}
++WINDOWS = os.name == 'nt'
++# Short on Windows: Zig's own folders are deep, and paths there end at 260 characters
++DATA = pathlib.Path(os.environ['LOCALAPPDATA']) / 'albs-iphone' if WINDOWS else HERE
++PROGRAMS = (0x00040000000EC200, 0x00040000000EC300, 0x00040000000EC400)   # Japan, USA, Europe
++
++
++def is_game(path):
++    """A dump of the game, by its header (build_module.py checks the rest)."""
++    try:
++        with open(path, 'rb') as f:
++            header = f.read(0x200)
++            if header[0x100:0x104] == b'NCSD':
++                f.seek(struct.unpack_from('<I', header, 0x120)[0] * 0x200)
++                header = f.read(0x200)
++        return header[0x100:0x104] == b'NCCH' and struct.unpack_from('<Q', header, 0x118)[0] in PROGRAMS
++    except (OSError, struct.error):
++        return False
++
++
++def find_game():
++    home = pathlib.Path.home()
++    for folder in (HERE, HERE.parent, home / 'Downloads', home / 'Desktop', home / 'Documents'):
++        for pattern in ('*', '*/*'):
++            try:
++                for path in sorted(folder.glob(pattern)):
++                    if path.suffix.lower() in ('.3ds', '.cci', '.cxi') and is_game(path):
++                        return str(path)
++            except OSError:
++                pass
++    return None
++
++
++def ask_game():
++    if WINDOWS:   # (the small Python INSTALLER.bat fetches has no tkinter)
++        script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; "
++                  "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Ton jeu / Your game'; "
++                  "$d.Filter = '3DS|*.3ds;*.cci;*.cxi'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }")
++        return subprocess.run(['powershell', '-NoProfile', '-STA', '-Command', script], stdout=subprocess.PIPE).stdout.decode('utf-8').strip()
++    try:
++        import tkinter
++        from tkinter import filedialog
++        window = tkinter.Tk()
++        window.withdraw()
++        return filedialog.askopenfilename(title='Your decrypted copy of A Link Between Worlds',
++                                          filetypes=[('3DS game dumps', '*.3ds *.cci *.cxi'), ('All files', '*')])
++    except Exception:  # noqa: BLE001 - no tkinter or no display: asked for here
++        return input('Your decrypted copy of A Link Between Worlds (.3ds, .cci or .cxi): ').strip().strip('"\'')
++
++
++def fetch_wheel(name, version, folder):
++    """A package from PyPI for this computer, checked against the SHA-256 PyPI gives. (Without pip: not every Python has it.)"""
++    arm = platform.machine().lower() in ('arm64', 'aarch64')
++    system = 'win' if WINDOWS else 'macosx' if sys.platform == 'darwin' else 'manylinux'
++    machine = 'amd64' if WINDOWS else ('arm64' if system == 'macosx' else 'aarch64') if arm else 'x86_64'
++    with urllib.request.urlopen('https://pypi.org/pypi/%s/%s/json' % (name, version), timeout=60) as reply:
++        files = json.load(reply)['urls']
++    wheel = next((f for f in files if f['filename'].endswith('.whl') and system in f['filename'] and machine in f['filename']), None)
++    if not wheel:
++        raise SystemExit('%s has no version for this computer (%s, %s).' % (name, system, machine))
++    with urllib.request.urlopen(wheel['url'], timeout=60) as reply:
++        data = reply.read()
++    if hashlib.sha256(data).hexdigest() != wheel['digests']['sha256']:
++        raise SystemExit('The download of %s is damaged: start again.' % name)
++    with zipfile.ZipFile(io.BytesIO(data)) as z:
++        z.extractall(folder)
++
++
++def prepare_kit(kit):
++    """kit/zig and kit/site, as build_module.py --kit takes them."""
++    if (kit / 'ready').is_file():
++        return
++    shutil.rmtree(kit, ignore_errors=True)
++    print('Downloading the build tools (once)...', flush=True)
++    for name, version in PACKAGES.items():
++        fetch_wheel(name, version, kit / 'site')
++    (kit / 'site' / 'ziglang').rename(kit / 'zig')
++    if not WINDOWS:
++        (kit / 'zig' / 'zig').chmod(0o755)
++    (kit / 'ready').touch()
++
++
++FRAMEWORK = '''<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleExecutable</key><string>AlbwAot</string>
++<key>CFBundleIdentifier</key><string>io.github.gminustwo.albw.aot</string>
++<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
++<key>CFBundleName</key><string>AlbwAot</string>
++<key>CFBundlePackageType</key><string>FMWK</string>
++<key>CFBundleShortVersionString</key><string>1.0</string>
++<key>CFBundleVersion</key><string>1</string>
++<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
++<key>MinimumOSVersion</key><string>16.0</string>
++</dict></plist>
++'''
++
++
++def add_module(app, library, info, game, out):
++    """A copy of the app with the native code and the game file in it; those it already held are replaced."""
++    temporary = out.with_suffix('.new')
++    with zipfile.ZipFile(app) as old, zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED) as new:
++        roots = {'/'.join(name.split('/')[:2]) for name in old.namelist() if name.startswith('Payload/') and '.app/' in name}
++        if len(roots) != 1:
++            raise SystemExit('%s is not an iPhone app.' % app)
++        root = roots.pop()
++        # a framework, not a library on its own: signing programs always sign those
++        module = root + '/Frameworks/AlbwAot.framework/'
++        added = {module + 'AlbwAot': library.read_bytes(), module + 'Info.plist': FRAMEWORK.encode(),
++                 root + '/albw-module.json': info.read_bytes()}
++        for item in old.infolist():
++            if item.filename not in added and not item.filename.startswith(root + '/game/'):
++                new.writestr(item, old.read(item))   # (its permissions are in item)
++        for name, content in added.items():
++            item = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
++            item.compress_type = zipfile.ZIP_DEFLATED
++            item.external_attr = (0o100755 if name.endswith('/AlbwAot') else 0o100644) << 16
++            new.writestr(item, content)
++        new.write(game, root + '/game/game' + pathlib.Path(game).suffix.lower(), zipfile.ZIP_STORED)
++    temporary.replace(out)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
++    parser.add_argument('game', nargs='?')
++    parser.add_argument('--app', type=pathlib.Path)
++    args = parser.parse_args()
++    app = args.app or next((p for p in sorted(HERE.glob('*.ipa')) if p.name != OUTPUT), None)
++    if not app or not app.is_file():
++        raise SystemExit('The app without a game (an .ipa) is not beside this script: unpack the whole iPhone kit.')
++    game = args.game or find_game() or ask_game()
++    if not game:
++        raise SystemExit('No game file chosen.')
++    print('Game: %s' % game, flush=True)
++    kit, work = DATA / 'kit', DATA / 'work'
++    prepare_kit(kit)
++    result = subprocess.run([sys.executable, str(SOURCES / 'tools/albw/recomp/build_module.py'), '--target', 'ios-arm64',
++                             '--dump', game, '--user', str(work), '--kit', str(kit)])
++    if result.returncode:
++        raise SystemExit('The native code could not be built (the reason is above).')
++    built = work / 'albw' / 'recomp-ios'
++    add_module(app, built / 'libalbw_aot.dylib', built / 'module.json', game, HERE / OUTPUT)
++    print('\nDone: %s\nIt holds your game: keep it for yourself.' % (HERE / OUTPUT))
++    if WINDOWS:
++        try:
++            os.startfile(HERE / OUTPUT)   # the sideloading program that opens .ipa files
++        except OSError:                   # none yet
++            print('Install Sideloadly from the page that opens, then drop the .ipa onto it.')
++            webbrowser.open('https://sideloadly.io/')
++            subprocess.run(['explorer', '/select,', str(HERE / OUTPUT)])
++    else:
++        print('Sign and install it on your iPhone with Sideloadly, AltStore or SideStore.')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/package/test_iphone.py b/tools/package/test_iphone.py
+new file mode 100644
+index 0000000..31884d6
+--- /dev/null
++++ b/tools/package/test_iphone.py
+@@ -0,0 +1,103 @@
++"""Checks iphone.py's chain without a game: a made-up one-function native code, compiled, marked for iOS and put into an app.
++    python tools/package/test_iphone.py [folder for the build tools, kept]"""
++import argparse
++import ctypes
++import pathlib
++import struct
++import subprocess
++import sys
++import tempfile
++import zipfile
++
++HERE = pathlib.Path(__file__).resolve().parent
++sys.path[:0] = [str(HERE), str(HERE.parents[0] / 'albw' / 'recomp')]
++import build_module  # noqa: E402
++import iphone  # noqa: E402
++
++REGISTRY = '''#include "aot_generated.h"
++#include <cstring>
++namespace AlbwAot {
++static void Run(Ctx& c) { unsigned char big[4096]; std::memset(big, (int)c.r[0], sizeof big); c.r[1] = big[c.r[2] & 4095]; }
++static const Entry entries[] = {{0x100000u, 0, Run}};
++static const u32 count = 1;
++extern const Shard kShards[] = {{entries, &count}};
++extern const u32 kShardCount = 1;
++extern const u8 kCodeSha256[32] = {};
++extern const u32 kTextBase = 0x100000u;
++extern const u32 kTextSize = 4;
++extern const Patchable kPatchable[] = {{0, 0, 0}};
++extern const u32 kPatchableCount = 0;
++extern const RegionSpan kRegionSpans[] = {{0x100000u, 0, 0x100000u, 0x100004u}};
++extern const u32 kRegionSpanCount = 1;
++}
++'''
++
++with tempfile.TemporaryDirectory() as folder:
++    folder = pathlib.Path(folder)
++    kit = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else folder / 'kit'
++    iphone.prepare_kit(kit)
++    compiler = build_module.Compiler(argparse.Namespace(target=build_module.IOS, cxx=None, kit=str(kit)))
++    (folder / 'generated').mkdir()
++    (folder / 'generated' / 'aot_registry.cpp').write_text(REGISTRY)
++    objects = build_module.compile_all(folder, compiler, 2)
++    library = folder / 'libalbw_aot.dylib'
++    compiler.link(objects, library, folder / 'obj')
++    data = library.read_bytes()
++    at, platforms, commands = 32, [], []
++    for _ in range(struct.unpack_from('<I', data, 16)[0]):
++        command, size = struct.unpack_from('<2I', data, at)
++        commands.append(command)
++        if command == 0x32:
++            platforms.append(struct.unpack_from('<2I', data, at + 8))
++        elif command == 0x19:
++            address, memory, offset, filed = struct.unpack_from('<4Q', data, at + 24)
++            assert not address % 0x4000 and not memory % 0x4000 and not offset % 0x4000
++            assert offset + filed == len(data) or not filed % 0x4000   # (the last, __LINKEDIT, ends with the file)
++        at += size
++    assert platforms == [(2, build_module.IOS_MIN << 16)], platforms
++    assert 0x1D not in commands and 0xE not in commands   # no signature of the linker's, no program's loader
++    if sys.platform == 'darwin':   # Apple's own tool takes it
++        signed = folder / 'signed.dylib'
++        signed.write_bytes(data)
++        subprocess.run(['codesign', '--force', '--sign', '-', str(signed)], check=True)
++        subprocess.run(['codesign', '--verify', '--strict', '--verbose=2', str(signed)], check=True)
++        # ...and its loader: the same library marked as a Mac's again, loaded and run
++        mac = bytearray(data)
++        at = 32
++        while struct.unpack_from('<I', mac, at)[0] != 0x32:
++            at += struct.unpack_from('<I', mac, at + 4)[0]
++        struct.pack_into('<2I', mac, at + 8, 1, 13 << 16)
++        signed.write_bytes(mac)
++        subprocess.run(['codesign', '--force', '--sign', '-', str(signed)], check=True)
++        module = ctypes.CDLL(str(signed)).albw_aot_module
++        module.restype = ctypes.POINTER(ctypes.c_uint32)
++        assert module()[0] == 1   # kModuleVersion
++    assert b'albw_aot_module' in data and b'albw_aot_region_spans' in data
++
++    base, out = folder / 'base.ipa', folder / 'out.ipa'
++    with zipfile.ZipFile(base, 'w') as z:
++        program = zipfile.ZipInfo('Payload/a.app/a')
++        program.external_attr = 0o100755 << 16
++        z.writestr(program, b'program')
++    info = folder / 'module.json'
++    info.write_text('{}')
++    game = folder / 'My Game.CCI'
++    header = bytearray(0x400)
++    header[0x100:0x104] = b'NCSD'
++    struct.pack_into('<I', header, 0x120, 1)
++    header[0x300:0x304] = b'NCCH'
++    assert not iphone.is_game(folder / 'none') and not iphone.is_game(base)
++    game.write_bytes(header)
++    assert not iphone.is_game(game)   # another game
++    struct.pack_into('<Q', header, 0x318, iphone.PROGRAMS[0])
++    game.write_bytes(header)
++    assert iphone.is_game(game)
++    iphone.add_module(base, library, info, game, out)
++    iphone.add_module(out, library, info, game, out)   # over its own output: replaced, not twice
++    with zipfile.ZipFile(out) as z:
++        assert sorted(z.namelist()) == ['Payload/a.app/Frameworks/AlbwAot.framework/AlbwAot', 'Payload/a.app/Frameworks/AlbwAot.framework/Info.plist', 'Payload/a.app/a', 'Payload/a.app/albw-module.json', 'Payload/a.app/game/game.cci']
++        assert z.read('Payload/a.app/Frameworks/AlbwAot.framework/AlbwAot') == data
++        assert z.getinfo('Payload/a.app/a').external_attr >> 16 == 0o100755
++    if len(sys.argv) > 2:
++        pathlib.Path(sys.argv[2]).write_bytes(data)
++print('iphone.py: ok')
