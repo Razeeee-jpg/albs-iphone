@@ -1,1 +1,58 @@
-placeholder
+# Builds the iPhone kit of A Link Between Screens (gminustwo/albs) with ios.patch, on GitHub's Mac. No game file goes here.
+name: iPhone kit
+on: workflow_dispatch
+permissions:
+  contents: write   # the release
+jobs:
+  windows:   # INSTALLER.bat and iphone.py on a real Windows, with a made-up game
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: port }
+      - uses: actions/checkout@v4
+        with: { repository: gminustwo/albs, ref: 0bc99f7c9d1fd635f4fc5bb0b48a4758091640a8, path: albs }
+      - shell: bash
+        run: git -C albs apply --whitespace=nowarn ../port/ios.patch
+      - shell: cmd
+        run: |
+          call albs\tools\package\INSTALLER.bat --help <nul
+          "%LOCALAPPDATA%\albs-iphone\python\python.exe" albs\tools\package\test_iphone.py
+  build:
+    needs: windows
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: port }
+      - uses: actions/checkout@v4
+        with: { repository: gminustwo/albs, ref: 0bc99f7c9d1fd635f4fc5bb0b48a4758091640a8, path: albs }
+      - name: Apply the iOS patch
+        run: git -C albs apply --whitespace=nowarn "$GITHUB_WORKSPACE/port/ios.patch"
+      - name: Xcode 26   # not a later one: its SDK asks for a window setup SDL 2 does not have
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)" && xcodebuild -version
+      - name: Pictures of the first screen
+        run: bash albs/tools/package/ios_home_preview.sh preview
+      - name: The native code's chain, with Apple's codesign on its result
+        run: python3 albs/tools/package/test_iphone.py
+      - name: Fetch the dependencies
+        run: |
+          brew install ninja shaderc
+          get() { git clone -q --depth 1 -b "$2" "https://github.com/$1" "deps/$3"; }
+          get libsdl-org/SDL release-2.32.10 sdl2
+          get facebook/zstd v1.5.7 zstd
+          get pnggroup/libpng v1.6.59 libpng
+          get google/shaderc v2026.4 shaderc
+          python3 deps/shaderc/utils/git-sync-deps
+          curl -fsSL -o deps/moltenvk.tar https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.1/MoltenVK-ios.tar
+          tar xf deps/moltenvk.tar -C deps
+      - name: Build
+        run: |
+          d="$GITHUB_WORKSPACE/deps"
+          ALBW_SDL2_SOURCE="$d/sdl2" ALBW_ZSTD_SOURCE="$d/zstd" ALBW_PNG_SOURCE="$d/libpng" \
+          SHADERC_SOURCE="$d/shaderc" MOLTENVK="$d/MoltenVK" bash albs/tools/package/ios.sh
+      - name: Publish the kit as a release of this repository
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          n=$((GITHUB_RUN_NUMBER + 6))   # kits 1 to 6 came from another repository
+          gh release create "kit-$n" albs/dist/*-iphone-kit.zip preview/*.png --repo "$GITHUB_REPOSITORY" --title "iPhone kit $n" --notes "The app without a game. See LISEZMOI.md."
