@@ -1,8 +1,13 @@
 # Builds the iPhone kit of A Link Between Screens (gminustwo/albs) with ios.patch, on GitHub's Mac. No game file goes here.
 name: iPhone kit
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:   # the job "again" fills them in
+      mac: { description: The kind of Mac, default: macos-26 }
+      tries: { description: Tries left when GitHub has no free Mac, default: "48" }
 permissions:
   contents: write   # the release
+  actions: write    # the next try
 jobs:
   windows:   # INSTALLER.bat and iphone.py on a real Windows, with a made-up game
     runs-on: windows-latest
@@ -20,7 +25,7 @@ jobs:
           "%LOCALAPPDATA%\albs-iphone\python\python.exe" albs\tools\package\test_iphone.py
   build:
     needs: windows
-    runs-on: macos-26-intel   # GitHub ran out of its ARM Macs (macos-26); the app is built for ARM either way
+    runs-on: ${{ inputs.mac }}   # (the app is built for ARM on an Intel one too)
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -55,5 +60,15 @@ jobs:
       - name: Publish the kit as a release of this repository
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          n=$((GITHUB_RUN_NUMBER + 6))   # kits 1 to 6 came from another repository
+          n=$(($(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName | ltrimstr("kit-")') + 1))
           gh release create "kit-$n" albs/dist/*-iphone-kit.zip --repo "$GITHUB_REPOSITORY" --title "iPhone kit $n" --notes "The app without a game. See LISEZMOI.md."
+  again:   # no free Mac: GitHub drops the job after 15 minutes without starting it. Another kind of Mac then, not after a real failure
+    needs: [windows, build]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.build.result != 'success' && needs.build.result != 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}", MAC: "${{ inputs.mac }}", TRIES: "${{ inputs.tries }}" }
+        run: |
+          case "$MAC" in macos-26) next=macos-26-intel;; macos-26-intel) next=macos-15;; macos-15) next=macos-15-intel;; *) next=macos-26;; esac
+          [ "$TRIES" -gt 1 ] || { echo "no tries left"; exit 1; }
+          gh workflow run ios.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f mac="$next" -f tries="$((TRIES - 1))"
