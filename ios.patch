@@ -1944,15 +1944,16 @@ index 0000000..36d0fa5
 +    main()
 diff --git a/tools/package/test_iphone.py b/tools/package/test_iphone.py
 new file mode 100644
-index 0000000..31884d6
+index 0000000..39df9ba
 --- /dev/null
 +++ b/tools/package/test_iphone.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,105 @@
 +"""Checks iphone.py's chain without a game: a made-up one-function native code, compiled, marked for iOS and put into an app.
 +    python tools/package/test_iphone.py [folder for the build tools, kept]"""
 +import argparse
 +import ctypes
 +import pathlib
++import platform
 +import struct
 +import subprocess
 +import sys
@@ -2019,9 +2020,10 @@ index 0000000..31884d6
 +        struct.pack_into('<2I', mac, at + 8, 1, 13 << 16)
 +        signed.write_bytes(mac)
 +        subprocess.run(['codesign', '--force', '--sign', '-', str(signed)], check=True)
-+        module = ctypes.CDLL(str(signed)).albw_aot_module
-+        module.restype = ctypes.POINTER(ctypes.c_uint32)
-+        assert module()[0] == 1   # kModuleVersion
++        if platform.machine() == 'arm64':   # (an Intel Mac cannot run it)
++            module = ctypes.CDLL(str(signed)).albw_aot_module
++            module.restype = ctypes.POINTER(ctypes.c_uint32)
++            assert module()[0] == 1   # kModuleVersion
 +    assert b'albw_aot_module' in data and b'albw_aot_region_spans' in data
 +
 +    base, out = folder / 'base.ipa', folder / 'out.ipa'
