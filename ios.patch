@@ -424,9 +424,18 @@ index a1e3271..046233a 100644
      static int keyboard = 0;
  #else
 diff --git a/native/runtime/albw/touch_controls.cpp b/native/runtime/albw/touch_controls.cpp
-index 8509823..f211453 100644
+index 8509823..668ec87 100644
 --- a/native/runtime/albw/touch_controls.cpp
 +++ b/native/runtime/albw/touch_controls.cpp
+@@ -1,7 +1,7 @@
+ // Touch controls for phones and tablets (discussion #45; Android, or any build with PWR_ALBW_TOUCH_CONTROLS=1): the 3DS's
+ // buttons and circle pad drawn over the picture and held by fingers, so the game plays without a controller. From
+ // 3DNewLand's (its issue 1) and msr2ds's (its #110 and #114), for a game with much more on its touch screen:
+-// - In play: a stick where its finger lands at the left, A, B, X and Y in the 3DS's places (a finger slides from one to the
++// - In play: a stick that stays in its place at the left, A, B, X and Y in the 3DS's places (a finger slides from one to the
+ //   next), L and R, and small buttons for the port's Items, Map and Gear, Start and the settings (Menu). The game's own
+ //   action prompt at the lower right ("A Touch") is A too.
+ // - While someone talks: A and B alone, beside the window's text and choices; the stick, which picks one, is drawn only while
 @@ -73,7 +73,7 @@ struct State {
  constexpr unsigned HoldMs = 60;
  
@@ -436,6 +445,60 @@ index 8509823..f211453 100644
      return true;
  #else
      static const bool here = std::getenv("PWR_ALBW_TOUCH_CONTROLS") != nullptr;
+@@ -88,7 +88,13 @@ bool Active() { return Playing() && !st.by_pad; }
+ bool HasStick() { return st.stick; }
+ float StickRadius() { return 14.f * st.u; }
+ void StickRest(float* x, float* y) { *x = std::max(26.f * st.u, StickRadius() + 3.f * st.u); *y = st.h - 30.f * st.u; }
+-bool InStickZone(float x, float y) { return x < st.w * .42f && y > st.h * .3f; }
++bool StickFixed() { return st.mode != ALBW_TOUCH_TALK; }   // (not drawn there until held: it goes where the finger lands)
++bool InStickZone(float x, float y) {
++    if (!StickFixed()) return x < st.w * .42f && y > st.h * .3f;
++    float rx, ry;
++    StickRest(&rx, &ry);
++    return std::hypot(x - rx, y - ry) <= 2.f * StickRadius();
++}
+ 
+ int FindFinger(SDL_FingerID id) {
+     for (std::size_t i = 0; i < st.fingers.size(); i++) if (st.fingers[i].id == id) return static_cast<int>(i);
+@@ -222,11 +228,7 @@ void StickMove(float x, float y) {
+     const float rad = StickRadius();
+     float dx = (x - st.stick_x) / rad, dy = (y - st.stick_y) / rad;
+     const float len = std::hypot(dx, dy);
+-    if (len > 1.f) {   // the base follows a finger that goes past its rim
+-        st.stick_x += dx / len * (len - 1.f) * rad;
+-        st.stick_y += dy / len * (len - 1.f) * rad;
+-        dx /= len; dy /= len;
+-    }
++    if (len > 1.f) { dx /= len; dy /= len; }   // (past its rim: the knob stops there, the base stays)
+     st.knob_x = dx; st.knob_y = dy;
+ }
+ bool Log() {
+@@ -324,10 +326,13 @@ extern "C" int albw_touchpad_event(const SDL_Event* e, float msx, float msy) {
+             const int owner = Hit(x, y, &tx, &ty);
+             if (owner == None) return 0;
+             if ((owner == Stick || owner == Stylus) && Held(owner)) return 1;   // (one finger has it)
+-            if (owner == Stick) {   // the base where the finger lands, kept on the screen
++            if (owner == Stick) {   // its base: its own place, or while someone talks where the finger lands, kept on the screen
+                 const float rad = StickRadius();
+-                st.stick_x = std::clamp(x, rad, st.w - rad);
+-                st.stick_y = std::clamp(y, rad, st.h - rad);
++                if (StickFixed()) StickRest(&st.stick_x, &st.stick_y);
++                else {
++                    st.stick_x = std::clamp(x, rad, st.w - rad);
++                    st.stick_y = std::clamp(y, rad, st.h - rad);
++                }
+                 StickMove(x, y);
+             }
+             if (owner == Stylus) { input_touch(1, tx, ty); st.stylus_ms = SDL_GetTicks(); st.stylus_until = 0; }
+@@ -454,7 +459,7 @@ extern "C" void albw_touchpad_draw(void* draw_list, void* font_used) {
+         if (const float fit = k.hw * 1.6f / t.x; fit < 1.f) { size *= fit; t.x *= fit; t.y *= fit; }   // (a wider font)
+         draw->AddText(font, size, {k.x - t.x * .5f, k.y - t.y * .5f}, lit ? ink_lit : ink, k.label);
+     }
+-    if (HasStick() && (st.mode != ALBW_TOUCH_TALK || Held(Stick))) {   // its base where its finger landed (else at rest), the knob over it
++    if (HasStick() && (st.mode != ALBW_TOUCH_TALK || Held(Stick))) {   // its base, the knob over it
+         const bool lit = Held(Stick);
+         float x = st.stick_x, y = st.stick_y;
+         if (!lit) StickRest(&x, &y);
 diff --git a/native/runtime/cpu.h b/native/runtime/cpu.h
 index e241c76..0d6011d 100644
 --- a/native/runtime/cpu.h
